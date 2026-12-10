@@ -878,6 +878,7 @@ class IQOSMazeTracker:
         self._pending: BoardGeometry | None = None
         self._pending_count = 0
         self._veto: dict[str, Any] | None = None          # REQ-CV-2 obscured-area tracking
+        self._patch = None                               # small obscured patch played around (this frame)
         self._accept_open: np.ndarray | None = None
         self._walls: np.ndarray | None = None
         self._wall_known: np.ndarray | None = None
@@ -1483,6 +1484,13 @@ class IQOSMazeTracker:
         if obscured:
             self.geometry_status = "obscured"
             return MazeObservation(None, obscured)
+        patch = self._patch
+        if patch is not None:
+            # small obscured patch: remembered walls stay walls; its open cells become hazards below
+            walls[patch & prev] = True
+            patch_open = {(int(c), int(r)) for r, c in zip(*np.nonzero(patch & ~walls))}
+        else:
+            patch_open = set()
         self._check_continuity(geo, walls, prev, seen if known is None else seen & known, ts)
         if self._accept_open is not None:   # after a possible semantic reset above
             self._allowed_open, self._accept_open = self._accept_open, None
@@ -1727,6 +1735,7 @@ class IQOSMazeTracker:
         edible = frozenset(c for c in frozen if c not in enemies and c != player and c not in wall_set)
         self.edible_enemies = edible
         self.frozen_enemies = frozenset()   # blue flames are edible now (see edible_enemies)
+        hazards |= patch_open - {player}
         self.hazards = frozenset(hazards)
         self.unidentified = frozenset(hazards)
         self.enemy_predictions = frozenset(predictions)
@@ -1875,6 +1884,7 @@ class IQOSMazeTracker:
         player is seen at >= 3 distinct cells outside it is accepted for this
         board (``_allowed_open``, cleared on any semantic reset).
         Toast cells count as blocked here."""
+        self._patch = None
         w = walls.copy()
         for c, r in overlay_cells:
             w[r, c] = True
@@ -1947,7 +1957,24 @@ class IQOSMazeTracker:
             self._veto = None
             self._accept_open = area2 | self._open_blocks(open_, 3)
             return ""
+        # SMALL PATCH (Windows, see SMALL_PATCH): a few known walls reading as open next to a visible player is a
+        # local glitch / small toast, not a dialog over the board. Live Windows: ~1 such veto per 1-2 min, median
+        # 1.3 s and up to 5.2 s with no key at all while the game ran on (the player parked at a wall as flames
+        # closed in). Keep playing: the remembered walls stay walls and the patch's open cells are reported as
+        # hazards (never entered) until the area reads normal again. Large regions and fresh boards keep the veto.
+        if (self.SMALL_PATCH and cont and len(players) == 1 and 0 < int(region.sum()) <= self.SMALL_PATCH_CELLS):
+            c, r = int(round(players[0].center[0])), int(round(players[0].center[1]))
+            if 0 <= r < region.shape[0] and 0 <= c < region.shape[1] and not region[r, c]:
+                self._patch = region.copy()
+                self.small_patches = getattr(self, "small_patches", 0) + 1
+                return ""
         return why
+
+    # Windows only: off by default (macOS recordings never show such patches, and a contentless vanished area must
+    # keep its veto until the player has moved, see ObscuredBoardTests); the host turns it on per tracker for the
+    # Windows backend or a profile (``maze_small_patch``).
+    SMALL_PATCH = False
+    SMALL_PATCH_CELLS = 12      # largest obscured region (cells) played around instead of vetoed
 
     # -- merged colour groups
     def _split_merged(self, lab: np.ndarray, st: np.ndarray, n: int, color: np.ndarray, hue: np.ndarray,

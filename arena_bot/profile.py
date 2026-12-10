@@ -17,12 +17,20 @@ class Profile:
     engine: str = "colors"
     input_delay_ms: float = 0
     game: str = "flow"
+    # Maze tuning for one platform (None = the desktop backend's default, on for Windows): play around a small
+    # obscured patch; L4/L5 safety before the key latency is measured; direct hunt of blue flames.
+    maze_small_patch: bool | None = None
+    maze_l45_safety: bool | None = None
+    maze_direct_hunt: bool | None = None
 
     def validate(self):
         if self.game not in ("flow","maze"):
             raise ValueError("Game must be flow or maze")
         if self.engine not in ("colors","iqos-flow","iqos-maze"):
             raise ValueError("Unknown vision engine")
+        for k in ("maze_small_patch","maze_l45_safety","maze_direct_hunt"):
+            if getattr(self,k) is not None and not isinstance(getattr(self,k),bool):
+                raise ValueError(f"{k} must be true, false or null")
         if not 0 <= self.input_delay_ms <= 2000:
             raise ValueError("Input delay must be between 0 and 2000 ms")
         if type(self.cols) is not int or type(self.rows) is not int or not 4 <= self.cols <= 80 or not 4 <= self.rows <= 80:
@@ -48,3 +56,26 @@ class Profile:
         result=cls(**json.loads(Path(path).read_text()))
         result.validate()
         return result
+
+
+def maze_platform_flags(profile,io):
+    """Maze tuning that only helps one platform: {'small_patch', 'l45_safety', 'direct_hunt'}. A profile value
+    (``maze_small_patch`` / ``maze_l45_safety`` / ``maze_direct_hunt``, True/False) wins; None means the desktop
+    backend's default (``MAZE_SMALL_PATCH`` / ``MAZE_L45_SAFETY`` / ``MAZE_DIRECT_HUNT``: on for the Windows backend,
+    off elsewhere)."""
+    out={}
+    for key,attr in (('small_patch','MAZE_SMALL_PATCH'),('l45_safety','MAZE_L45_SAFETY'),
+                     ('direct_hunt','MAZE_DIRECT_HUNT')):
+        v=getattr(profile,'maze_'+key,None)
+        out[key]=bool(v) if v is not None else bool(getattr(io,attr,False))
+    return out
+
+def apply_maze_platform_flags(ctrl,tracker,flags):
+    """Small obscured patch on the Maze tracker; L4/L5 safety fallback (before the key latency is measured) and
+    direct hunt on the controller, which passes them to the planner. The measured latency itself still gates the
+    L4/L5 levers (Controller._planner_latency_sync)."""
+    inner=getattr(tracker,'tracker',tracker)
+    if inner is not None and hasattr(inner,'SMALL_PATCH'):
+        inner.SMALL_PATCH=bool(flags.get('small_patch'))
+    ctrl.MAZE_L45_HINT=True if flags.get('l45_safety') else None
+    ctrl.MAZE_DIRECT_HUNT_HINT=True if flags.get('direct_hunt') else None

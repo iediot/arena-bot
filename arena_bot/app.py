@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QLabel,QPushButt
     QSpinBox,QDoubleSpinBox,QCheckBox,QHBoxLayout,QVBoxLayout,QFormLayout,QGroupBox,
     QFileDialog,QMessageBox,QPlainTextEdit,QSplitter,QScrollArea)
 from .lab import LocalGame
-from .profile import Profile
+from .profile import Profile, apply_maze_platform_flags, maze_platform_flags
 from .controller import Controller
 from .dispatch import should_send,cadence_ok,defer_command,flow_tap
 from .vision import VisionConfig, VisionTracker
@@ -288,7 +288,8 @@ def feed_hud(hud,ctrl,frame,now=None):
             rec=decision_rec.recorder()
             if rec is not None and rec.t0 is not None:
                 rec.event('hud',lives=hints.get('lives'),time_left=hints.get('time_left'),
-                          score=hints.get('score'),raw=dict(hud.last_raw),reads=hud.reads,errors=hud.errors)
+                          score=hints.get('score'),raw=dict(hud.last_raw),text=list(getattr(hud,'last_text',[]) or []),
+                          reads=hud.reads,errors=hud.errors)
     except Exception:
         hud.errors+=1
 
@@ -632,11 +633,14 @@ class DesktopWorker(QThread):
                 elif self.profile.engine=='iqos-maze' and self.kind=='maze':
                     from .adapters import AdaptiveMazeTracker
                     tracker=AdaptiveMazeTracker(wrap=self.profile.wrap)
-                return Controller(cfg,kind=self.kind,tracker=tracker,
-                                  input_delay_ms=self.profile.input_delay_ms if continuous else None,
-                                  transient_grace_ms=90 if self.profile.engine=='iqos-flow' else 200 if self.profile.engine=='iqos-maze' else 0,
-                                  max_missed_steps=2 if continuous else 1,
-                                  motion_tracking=self.kind=='maze' and continuous)
+                ctrl_=Controller(cfg,kind=self.kind,tracker=tracker,
+                                 input_delay_ms=self.profile.input_delay_ms if continuous else None,
+                                 transient_grace_ms=90 if self.profile.engine=='iqos-flow' else 200 if self.profile.engine=='iqos-maze' else 0,
+                                 max_missed_steps=2 if continuous else 1,
+                                 motion_tracking=self.kind=='maze' and continuous)
+                if self.kind=='maze':
+                    apply_maze_platform_flags(ctrl_,tracker,maze_platform_flags(self.profile,io))
+                return ctrl_
             if continuous:
                 from .runtime import ContinuousController
                 ctrl=ContinuousController(controller_factory)

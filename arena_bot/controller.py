@@ -193,6 +193,7 @@ class Controller:
                 if tracked and plan_ps is not None and plan_ps['dir'] is direction and nk is None:
                     self._presend=dict(plan_ps,sent=now)
                     self.presends=getattr(self,'presends',0)+1
+                    self._ps_count('SENT')
                 elif not (tracked and nk is not None and nk[0] is direction):
                     self._presend=None      # any other non-pipelined key replaces the pre-sent turn
             if self.kind=='maze' and tracked and plan_b is not None and plan_b['dir'] is direction:
@@ -485,6 +486,33 @@ class Controller:
         fast=float(getattr(self,'speed_factor',1.0) or 1.0)>1.0
         try:
             pl.ext_tick_s=(tick/1000.0) if (tick and fast) else None
+        except Exception:
+            pass
+        self._planner_latency_sync(pl,t)
+
+    # Host hints for the v14 planner (None = off), set from the profile (``maze_l45_safety`` / ``maze_direct_hunt``)
+    # or the platform default (on for the Windows backend): L4/L5 safety before the key latency is measured, and
+    # the direct hunt of blue flames.
+    MAZE_L45_HINT=None
+    MAZE_DIRECT_HUNT_HINT=None
+
+    def _planner_latency_sync(self,pl,t):
+        """Give the planner the MEASURED key latency (``delay_hint_ms``, None until a clean acknowledgement), the
+        L4/L5 fallback (``l45_hint``) and the direct hunt switch (``direct_hunt_hint``), like the HUD's lives_hint:
+        the v14 L4/L5 safety levers apply only at high latency (Windows ~0.4 s), they cost score at the ~0.29 s
+        measured on macOS."""
+        if not hasattr(pl,'delay_hint_ms'):
+            return
+        measured=None
+        try:
+            if getattr(t,'delay_samples',None):
+                measured=float(t.delay_ms)
+        except Exception:
+            measured=None
+        try:
+            pl.delay_hint_ms=measured
+            pl.l45_hint=self.MAZE_L45_HINT
+            pl.direct_hunt_hint=self.MAZE_DIRECT_HUNT_HINT
         except Exception:
             pass
 
@@ -2044,16 +2072,25 @@ class Controller:
     PRESEND_SURVIVE=True   # threat near: pre-send only into a branch that lives the planner's full horizon
     PRESEND_OVERRIDE_MODES=frozenset({'survive','legacy-flee','hunt','legacy-hunt','wait'})
 
+    def _ps_count(self,reason):
+        """Count why a pre-send candidate was rejected, and 'SENT' pre-sends (decision recorder diagnostics);
+        returns None."""
+        c=getattr(self,'presend_reject',None)
+        if c is None:
+            c=self.presend_reject={}
+        c[reason]=c.get(reason,0)+1
+        return None
+
     def _presend_candidate(self,state,target,plan):
         """Pre-send dict(dir, turn, lead, heading, order, cells, origin) for ``plan`` or None."""
         t=self.timing
         if (not self.PRESEND or t is None or target is None or plan is None or plan.direction is None
                 or not plan.path or not getattr(t,'tick_ms',None)):
-            return None
+            return self._ps_count('no plan/timing')
         h=getattr(t,'heading',None)
         hl=getattr(t,'last_landing_heading',None) or h
         if h is None or hl is not h or plan.direction is not h:
-            return None
+            return self._ps_count('turn at landing' if (h is not None and plan.direction is not h) else 'heading')
         route=tuple(plan.path)
         lr=getattr(self.maze_planner,'last_route',None) if self.PRESEND_ROUTE else None
         if (lr and lr[0]==target.player and lr[1] is plan.direction and len(lr[2])>len(route)
@@ -2075,39 +2112,39 @@ class Controller:
                 continue
             d=next((k for k in Direction if target.neighbor(prev,k)==c),None)
             if d is None or d is h or d is h.opposite or j==0:
-                return None
+                return self._ps_count('route not straight-then-turn')
             turn=(j,prev,d)
             break
         if turn is None:
-            return None
+            return self._ps_count('no turn within lead')
         j,T,d=turn
         corridor=[state.player]
         for c in tuple(getattr(t,'last_landing_path',()) or ())+tuple(route[:j]):
             if c!=state.neighbor(corridor[-1],h):
-                return None         # wall stop / not one straight run
+                return self._ps_count('corridor not straight')         # wall stop / not one straight run
             corridor.append(c)
         if corridor[-1]!=T or len(set(corridor))!=len(corridor):
-            return None
+            return self._ps_count('corridor mismatch')
         if any(state.passable(state.neighbor(c,d)) for c in corridor[:-1]):
-            return None             # legal earlier: a buffered key would turn there
+            return self._ps_count('turn legal earlier')             # legal earlier: a buffered key would turn there
         if not state.passable(state.neighbor(T,d)):
-            return None
+            return self._ps_count('turn blocked')
         if not state.passable(state.neighbor(T,h)):
             # Pure bend / wall stop: a late key only stalls a tick there (never a missed turn) and the v8 bend
             # bracket owns it (incl. unbuffered 'once' repeats: test_full_speed_chase_survives_delays failed
             # with bend pre-sends). Pre-send only where going straight past T is possible (D1 class).
-            return None
+            return self._ps_count('pure bend')
         if not self._presend_safe(target,route[:j],T,d,j):
-            return None
+            return self._ps_count('unsafe')
         if self.PRESEND_SURVIVE and not self._presend_survives(target,route,j,d):
             self.presend_survive_veto=getattr(self,'presend_survive_veto',0)+1
-            return None             # threat near and the branch after the turn fails the worst-case horizon
+            return self._ps_count('survive veto')             # threat near and the branch after the turn fails the worst-case horizon
         try:
             at_t=replace(target,player=T)
         except (TypeError,ValueError):
             return None
         if self._hold_reason(at_t,Plan(d,tuple(route[j:]),plan.reason)):
-            return None             # the route needs another turn inside the input delay after T
+            return self._ps_count('hold after turn')             # the route needs another turn inside the input delay after T
         return dict(dir=d,turn=T,lead=j,heading=h,order=tuple(corridor),cells=frozenset(corridor),
                     origin=state.player)
 

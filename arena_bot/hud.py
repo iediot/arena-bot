@@ -26,11 +26,21 @@ _LIVES = re.compile(r"vie\w{0,3}\W{0,3}(\d{1,2})\b")
 _SCORE = re.compile(r"scor\w?\W{0,3}(\d{1,7})\b")
 _TIME = re.compile(r"timp\W{0,3}(\d{1,3})\b")
 
+#: HUD strip margin left and right of the board, in cell pitches (the lives pill sticks out on the left).
+HUD_SIDE_PITCHES = 1.5
+
 
 def _norm(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text)
     stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return " ".join(stripped.casefold().split())
+
+
+_SLIPS = str.maketrans({"o": "0", "i": "1", "l": "1"})
+
+
+def _digits(tok: str) -> str:
+    return tok.translate(_SLIPS) if tok and all(ch.isdigit() or ch in "oil" for ch in tok) else tok
 
 
 def parse_hud(boxes: Any) -> dict[str, int]:
@@ -41,10 +51,24 @@ def parse_hud(boxes: Any) -> dict[str, int]:
         rect = getattr(b, "rect", None)
         if not isinstance(text, str):
             continue
-        items.append(((rect[1] if rect else 0.0), (rect[0] if rect else 0.0), text))
-    # One HUD row: left-to-right. (Rows differ by > 1 box height only for stray text; keep reading order.)
-    items.sort(key=lambda it: (round(it[0] / 40.0), it[1]))
-    line = _norm(" ".join(t for _, _, t in items))
+        cy = (rect[1] + rect[3] / 2.0) if rect and len(rect) >= 4 else (rect[1] if rect else 0.0)
+        hh = float(rect[3]) if rect and len(rect) >= 4 else 0.0
+        items.append((cy, (rect[0] if rect else 0.0), text, hh))
+    # One HUD row: left-to-right. Boxes whose vertical centres are within about half a text height of the row's
+    # first box are the same row. (A fixed round(y / 40) bucket could split "Vieți" at y 59.7 from its "3" at
+    # y 60.5 when Windows OCR returns them as two lines.)
+    items.sort(key=lambda it: it[0])
+    rows: list[list] = []
+    for it in items:
+        if rows and abs(it[0] - rows[-1][0][0]) <= max(8.0, 0.6 * max(it[3], rows[-1][0][3])):
+            rows[-1].append(it)
+        else:
+            rows.append([it])
+    ordered = [it for row in rows for it in sorted(row, key=lambda it: it[1])]
+    line = _norm(" ".join(it[2] for it in ordered))
+    # OCR letter/digit slips in the values (live Windows: "Timp IO", "Timp II", "Timp O", "Scor O"): a token made
+    # only of digits and o / i / l is a number
+    line = " ".join(_digits(tok) for tok in line.split())
     out: dict[str, int] = {}
     m = _LIVES.search(line)
     if m and 0 <= int(m.group(1)) <= 9:
@@ -74,7 +98,9 @@ def hud_strip(frame: np.ndarray, geo: Any) -> np.ndarray | None:
         return None
     h, fw = frame.shape[:2]
     top, bottom = int(round(y0 - 3.1 * py)), int(round(y0 - 0.75 * py))
-    left, right = int(round(x0 - 0.5 * px)), int(round(x0 + w + 0.5 * px))
+    # The "Vieți N" pill starts left of the board's wall edge: with a 0.5-pitch margin its label touched the strip
+    # edge and OCR dropped it (Windows recordings: lives read in ~20% of the HUD readings, score/timer in ~90%).
+    left, right = int(round(x0 - HUD_SIDE_PITCHES * px)), int(round(x0 + w + HUD_SIDE_PITCHES * px))
     top, left, right = max(0, top), max(0, left), min(fw, right)
     if bottom - top < 0.9 * py or right - left < 0.5 * w:
         return None
@@ -134,6 +160,8 @@ class HudReader:
         self.errors = 0
         self.dropped = 0
         self.last_raw: dict[str, int] = {}
+        self.last_text: list = []
+        self.lives_retries_ok = 0
         self._lives = None          # (value, ts) confirmed
         self._lives_cand = None     # (value, count)
         self._time = None           # (value, ts)
@@ -201,7 +229,16 @@ class HudReader:
             if self.reader is None:
                 from .platform.ocr import default_text_reader
                 self.reader = default_text_reader()
-            got = parse_hud(self.reader.read(strip))
+            boxes = self.reader.read(strip)
+            # recorder diagnostics: the raw OCR words (text, x, y) of the last reading
+            self.last_text = [(str(getattr(b, "text", b)), round(float((getattr(b, "rect", None) or (0, 0))[0])),
+                               round(float((getattr(b, "rect", None) or (0, 0))[1]))) for b in (boxes or ())][:12]
+            got = parse_hud(boxes)
+            if "lives" not in got and self.lives_retry:
+                lives = self._read_lives(strip)
+                if lives is not None:
+                    got["lives"] = lives
+                    self.lives_retries_ok += 1
         except Exception:
             self.errors += 1
             if self.errors >= 5 and self.reads == 0:
@@ -209,6 +246,26 @@ class HudReader:
             return
         self.reads += 1
         self.ingest(got, ts)
+
+    #: second OCR pass on the lives pill when the whole-strip read has no lives. Live Windows (3 games): on the
+    #: 21x15 board the OCR returned "Scor" and "Timp" but never the "Vieți" pill (lives read in 22-31% of the
+    #: readings, none on level 1), although the pill is inside the strip.
+    lives_retry = True
+    LIVES_PART = 0.28           # left part of the strip holding the lives pill
+    LIVES_UPSCALE = 2.0
+
+    def _read_lives(self, strip: np.ndarray) -> int | None:
+        h, w = strip.shape[:2]
+        part = np.ascontiguousarray(strip[:, : max(1, int(round(w * self.LIVES_PART)))])
+        try:
+            import cv2
+            part = cv2.resize(part, None, fx=self.LIVES_UPSCALE, fy=self.LIVES_UPSCALE, interpolation=cv2.INTER_CUBIC)
+        except ImportError:  # pragma: no cover - OpenCV is a declared dependency
+            pass
+        boxes = self.reader.read(np.ascontiguousarray(part))
+        self.last_text = list(self.last_text) + [("[lives] " + str(getattr(b, "text", b)), 0, 0)
+                                                 for b in (boxes or ())][:4]
+        return parse_hud(boxes).get("lives")
 
     def ingest(self, got: dict[str, int], ts: float) -> None:
         """Validate one parsed reading taken at ``ts``. Lives: a first value is taken at once; a change needs

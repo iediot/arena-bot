@@ -23,6 +23,7 @@ Established techniques used (design only, no code copied):
 """
 from __future__ import annotations
 
+import copy
 import math
 import os
 _DBG = bool(os.environ.get("V14_DBG"))
@@ -392,6 +393,62 @@ class V14Config:
     presweep_w: float = 1.0
     presweep_n: int = 6
     sweep_tol_s: float = 1.5
+    # DIRECT HUNT (with freeze / flameHunter, go straight for the flames). The junction search values an edible
+    # flame only inside its h_soft horizon and through a diffused position table, so a far or moving blue flame is
+    # often worth less than the next dots. While edible flames are catchable inside their window (no diamond is
+    # visible, and the bot is not fleeing), walk the SHORTEST WORST-CASE-SAFE route to the nearest one:
+    # a time-layered BFS that never enters a cell a lethal flame (or an edible flame turning lethal at its window's
+    # end) may occupy at that tick (h_hard horizon), arrives inside the window (closing speed for moving flames),
+    # ends on a survivable cell, and keeps the soft survival estimate >= direct_hunt_alive. Eaten flames stay gone for
+    # the rest of the level (live), so every catch is points AND permanent safety. Re-planned every decision tick
+    # (closed-loop pursuit of moving flames). The route obeys the same rules as the search: never clear the level
+    # early (``survivors(path, keep_n) >= keep_n`` over every dot, farmed ones and magnet pulls included), a visible
+    # diamond always wins, and a first step the controller blocked (re-plan) is never taken.
+    # WINDOWS ONLY by default: the host turns it on with ``direct_hunt_hint`` (Windows backend or the profile's
+    # maze_direct_hunt). In the macOS offline replay it ate more blue flames per edible window (0.77 vs 0.64) but
+    # was score-neutral with slightly fewer diamonds taken. [True = on everywhere]
+    # L4/L5 SAFETY (live Windows, 2 games: no life lost on L1-L3, all three lost within 25 s on L4 23x17 with three
+    # lethal flames at 0.94 of the player speed and ~0.4 s key-to-screen latency, ~0.1 s more than this planner was
+    # tuned with; every death was a flee whose worst case already failed within 1-4 ticks). On L4/L5 boards the
+    # planner runs with the existing safety levers ON: +1 worst-case occupancy tick (latency margin), refuge
+    # territory (leaves with few cells reachable before every flame cost up to l45_terr_w), pocket penalty
+    # (dead-end pockets near flames cost up to l45_pocket_w) and a higher death-cost floor.
+    # HIGH LATENCY ONLY: the levers cost score and lives at ~290 ms (offline replay), so they apply only when the
+    # host's measured key latency (``delay_hint_ms``) is >= l45_min_delay_ms; before a measurement exists the host
+    # fallback ``l45_hint`` (profile / platform: on for Windows) decides. The diamond must-take filter keeps the
+    # base h_strict. [False = rev10 behaviour]
+    l45_safety: bool = True
+    l45_min_delay_ms: float = 360.0
+    l45_margin: int = 2
+    l45_terr_w: float = 80.0
+    l45_pocket_w: float = 40.0
+    l45_death_floor: float = 0.7
+    # ... LATENCY HORIZON (live Windows, 14 L4 life losses, 10 of them in the first 15 s of the level): a key acts
+    # ~0.4 s = ~2.8 L4 ticks after it is sent, so a worst-case failure first seen at tick h_strict (4) left about one
+    # tick to react, and the escape key arrived after the corridor had closed (trace: 5 s circling one pillar with
+    # 'late risk 12/12 .. 9/12', then 'flee' at 7, 5, 1). On L4/L5 a worst-case failure within l45_h_strict ticks is
+    # never accepted while an alternative exists, and the worst case is checked l45_h_hard ticks ahead.
+    l45_h_strict: int = 7
+    l45_h_hard: int = 14
+    gold_h_strict: int = 0          # diamond must-take filter tick (0 = h_strict; the L4/L5 levers pin the base)
+    # ICON CHASE (live Windows, 9 games: 99 of 211 non-diamond icons expired unpicked, most after the full ~8.3 s
+    # life, 10-33 cells away and often with no flame on the board; the single icon slot was blocked ~560 s, while
+    # the next spawn may be a goldRush diamond that triples the whole score). The search values an icon only inside
+    # its h_soft horizon, so far icons lost to dots. When an icon is up, the search's route does not take it, and
+    # no hunt / flee / visible diamond holds, walk the shortest worst-case-safe route to the icon reachable first
+    # inside its real life (icon_chase_life_s), with soft survival >= icon_chase_alive (same BFS and rules as
+    # DIRECT HUNT). Magnets the economy marks as harmful (negative value) are not chased.
+    # OFF by default: in the offline replay it cost lives (more L3/L5 deaths, twice the game-overs). [True = on]
+    icon_chase: bool = False
+    icon_chase_alive: float = 0.85
+    icon_chase_life_s: float = 8.2
+    direct_hunt: bool = False
+    direct_hunt_alive: float = 0.8
+    direct_hunt_max: int = 80       # BFS layers (ticks)
+    # ... aim at where a MOVING blue flame is now, not where it was captured: the frame is ``lag`` player ticks old
+    # (Windows live: ~0.4 s key-to-screen, ~0.1 s frames), so the target is advanced along the flame's observed
+    # heading by speed x lag cells, following its corridor and stopping at the first junction or wall. [False]
+    direct_hunt_lead: bool = True
 
 
 class _Topo:
@@ -584,7 +641,8 @@ class V14MazePlanner(JunctionMazePlanner):
                                                  "time_left_hint", "farming_now", "_sf", "_lvl_est",
                                                  "pacing_now", "icon_ctr", "pace_wait_ok", "econ_dbg",
                                                  "_icon_mem", "_eat_v", "_gold_status", "_gold_ep",
-                                                 "gold_episodes", "sweep_now", "_sw_anchor"})
+                                                 "gold_episodes", "sweep_now", "_sw_anchor", "delay_hint_ms",
+                                                 "l45_hint", "direct_hunt_hint"})
 
     def __init__(self, config=None, legacy=None, clock=time.thread_time, v14: Optional[V14Config] = None):
         object.__setattr__(self, "v14", v14 or V14Config())
@@ -592,6 +650,9 @@ class V14MazePlanner(JunctionMazePlanner):
         object.__setattr__(self, "_topo_key", None)
         object.__setattr__(self, "lives_hint", None)    # v16: lives left, set by the host when it knows them
         object.__setattr__(self, "time_left_hint", None)    # rev3: HUD level timer (s left), set by the host
+        object.__setattr__(self, "delay_hint_ms", None)     # measured key latency (ms), set by the host; None = unknown
+        object.__setattr__(self, "l45_hint", None)          # L4/L5 safety before a latency measurement (host fallback)
+        object.__setattr__(self, "direct_hunt_hint", None)  # DIRECT HUNT on for this host (Windows), set by the host
         object.__setattr__(self, "farming_now", False)
         object.__setattr__(self, "_sf", 1.0)
         object.__setattr__(self, "_lvl_est", None)
@@ -752,7 +813,14 @@ class V14MazePlanner(JunctionMazePlanner):
         now = float(getattr(state, "timestamp", 0.0) or 0.0)
         plan, mode = None, "v14"
         try:
-            plan, mode = self._v14(state, now)
+            base = self.v14
+            hot = self._l45_cfg(state)
+            if hot is not None:
+                object.__setattr__(self, "v14", hot)
+            try:
+                plan, mode = self._v14(state, now)
+            finally:
+                object.__setattr__(self, "v14", base)
         except Exception as exc:                    # never break the controller: v12 path stands
             self.v14stats["errors"] += 1
             self.stats["errors"] = self.stats.get("errors", 0) + 1
@@ -1183,6 +1251,7 @@ class V14MazePlanner(JunctionMazePlanner):
         kinds = dict(getattr(state, "powerup_kinds", None) or ())
         icons = {}
         gold_cells = []      # v16: (cell index, ticks left) of visible diamonds
+        icon_age = {}        # icon cell index -> seconds since first sighting (ICON CHASE)
         if self._icon_seen is None:
             self._icon_seen = {}
         seen_icons = self._icon_seen
@@ -1211,6 +1280,7 @@ class V14MazePlanner(JunctionMazePlanner):
                 gold_cells.append((i, exp_t))
             v_, kd_ = self._icon_value(kind, i, lethal, T, len(dots), tick)
             icons[i] = (v_, kd_, exp_t)
+            icon_age[i] = max(0.0, now - first_seen)
         for key in [k_ for k_ in seen_icons if k_ not in live_icons]:
             del seen_icons[key]
         # rev4 icon economy: pellets eaten since the last icon spawn (class-level per board: survives a death)
@@ -1909,7 +1979,8 @@ class V14MazePlanner(JunctionMazePlanner):
         # rev6 DIAMOND MUST-TAKE (overrides dots / icons / flames / pacing / commitment / reversal lock)
         gold_k = None
         if gold_must and gold_open and gold_res:
-            ok_ = [k for k, r in gold_res.items() if r[3] >= cfg.gold_must_alive and r[2] > h_strict
+            gold_hs = int(cfg.gold_h_strict or h_strict)
+            ok_ = [k for k, r in gold_res.items() if r[3] >= cfg.gold_must_alive and r[2] > gold_hs
                    and not (cfg.clear_hard and no_clear and r[0] < -0.5 * clear_pen)]
             if ok_:
                 gold_k = max(ok_, key=lambda k: gold_res[k][0])
@@ -1965,6 +2036,45 @@ class V14MazePlanner(JunctionMazePlanner):
                     self.v14stats["net"] = self.v14stats.get("net", 0) + 1
                 k_best, path = kn, tuple(pl_)
                 mode = "collect"
+        # DIRECT HUNT (see V14Config.direct_hunt). Never while a diamond is visible (must-take); the route keeps the
+        # never-clear rule (the search's own survivors test) and skips first steps the controller blocked.
+        dh_keep = (lambda pth: survivors(pth, keep_n) >= keep_n) if no_clear else None
+        dh_skip = blocked_first or None
+        if ((cfg.direct_hunt or getattr(self, "direct_hunt_hint", None)) and eat_meta and mode != "survive"
+                and not (gold_open and gold_cells)):
+            dh_targets = eat_meta
+            if cfg.direct_hunt_lead:
+                dh_targets = [(self._hunt_lead(T, ci, hk, s_e * lag) if (not frozen and hk is not None) else ci,
+                               rem_ticks, 1.0 if frozen else max(0.3, 1.0 - 0.5 * s_e))
+                              for ci, hk, rem_ticks, frozen, _rf, s_e in edible if rem_ticks > 0]
+            dh = self._direct_hunt(T, p0, dh_targets, occl, Vl, ql, Hh, Hs, nbr, keep=dh_keep, skip_first=dh_skip)
+            if dh is not None:
+                kn, pl_, pa_ = dh
+                if kn != k_best or tuple(pl_) != tuple(path):
+                    self.v14stats["direct_hunt"] = self.v14stats.get("direct_hunt", 0) + 1
+                k_best, path, palive, eat_gain = kn, tuple(pl_), pa_, 1.0
+                mode = "hunt"
+        # ICON CHASE (see V14Config.icon_chase): same rules as DIRECT HUNT
+        chased = False
+        if (cfg.icon_chase and icons and mode not in ("survive", "hunt") and tick > 0
+                and not (gold_open and gold_cells)
+                and not any(c_ in icons and icons[c_][0] > 0 for c_ in path)):
+            ic_targets = []
+            for i_, iv_ in icons.items():
+                if iv_[0] <= 0 or iv_[1] in ("goldRush", "triple"):
+                    continue
+                rem_ = (cfg.icon_chase_life_s - cfg.icon_life_margin_s - icon_age.get(i_, 0.0)) / tick - lag
+                if rem_ > 0:
+                    ic_targets.append((i_, rem_, 1.0))
+            if ic_targets:
+                dh = self._direct_hunt(T, p0, ic_targets, occl, Vl, ql, Hh, Hs, nbr, keep=dh_keep,
+                                       skip_first=dh_skip, alive=cfg.icon_chase_alive)
+                if dh is not None:
+                    kn, pl_, pa_ = dh
+                    self.v14stats["icon_chase"] = self.v14stats.get("icon_chase", 0) + 1
+                    k_best, path, palive = kn, tuple(pl_), pa_
+                    mode = "power"
+                    chased = True
         d = _DIRS[k_best]
         if cfg.gold_path_end and gold_open and gold_cells:
             gset_ = {gi for gi, gexp in gold_cells}
@@ -1989,6 +2099,8 @@ class V14MazePlanner(JunctionMazePlanner):
                 mode = "power"
             why = "power-up"
             self.v14stats["power"] += 1
+        if chased and mode == "power":
+            why = "power-up (chase %d cells)" % len(path)
         if mode == "survive":
             why = "flee (worst case fails at %d/%d)" % (hard, Hh)
         elif hard <= Hh and mode in ("collect", "power"):
@@ -2010,6 +2122,80 @@ class V14MazePlanner(JunctionMazePlanner):
         return Plan(d, path_cells, reason), mode
 
     _BOARD_CLOCK: dict = {}     # class level (survives the planner re-creation after a death): key -> [t0, last, nd]
+
+    @staticmethod
+    def _hunt_lead(T, ci, hk, cells):
+        """Cell index ``cells`` (rounded) steps from ``ci`` along heading ``hk``; stops before a wall and at the
+        first junction (the flame's choice there is unknown)."""
+        n = int(round(max(0.0, cells)))
+        cur = ci
+        for _ in range(n):
+            nxt = T.nbr[cur][hk]
+            if nxt < 0:
+                break
+            cur = nxt
+            if T.deg[cur] >= 3:
+                break
+        return cur
+
+    def _direct_hunt(self, T, p0, eat_meta, occl, Vl, ql, Hh, Hs, nbr, keep=None, alive=None, skip_first=None):
+        """(first direction k, path of cell indices, soft survival) of the shortest worst-case-safe route to the
+        nearest edible flame catchable inside its window, or None.
+
+        eat_meta: (flame cell, remaining edible ticks, closing divisor) per edible flame (divisor 1 = frozen).
+        occl[t][v]: worst-case lethal occupancy at tick t (rows 0..Hh+2); Vl[t][v]: survivable from (t, v) to Hh;
+        ql[t][v]: soft per-tick collision probability (rows 0..Hs+1). keep: ``keep(path) -> bool``, False when the
+        path would break the never-clear rule (the search's survivors test), or None. skip_first: first cells the
+        controller blocked (re-plan); routes starting there are not taken."""
+        cfg = self.v14
+        Dl = T.Dl
+        targets = {}
+        for ci, rem, div in eat_meta:
+            if rem <= 0 or Dl[p0][ci] >= 10 ** 4 or Dl[p0][ci] / div > rem:
+                continue
+            old = targets.get(ci)
+            if old is None or rem > old[0]:
+                targets[ci] = (rem, div)
+        if not targets:
+            return None
+        tmax = int(min(cfg.direct_hunt_max, max(r * d for r, d in targets.values()) + 1))
+        n_occ = len(occl)
+        n_q = len(ql)
+        layers = [{p0: None}]
+        for t in range(1, tmax + 1):
+            cur = {}
+            occ_t = occl[t] if t < n_occ else None
+            for u in layers[-1]:
+                for k in range(4):
+                    v = nbr[u][k]
+                    if v < 0 or v in cur or (occ_t is not None and occ_t[v]):
+                        continue
+                    if t == 1 and skip_first and v in skip_first:
+                        continue
+                    cur[v] = u
+            if not cur:
+                return None
+            layers.append(cur)
+            hits = [v for v in cur if v in targets and t / targets[v][1] <= targets[v][0]]
+            for v in sorted(hits, key=lambda c: targets[c][0]):
+                if t <= Hh and not Vl[t][v]:
+                    continue
+                path = [v]
+                for j in range(t, 1, -1):
+                    path.append(layers[j][path[-1]])
+                path.reverse()
+                if keep is not None and not keep(path):
+                    continue
+                pa = 1.0
+                for j, c in enumerate(path, 1):
+                    if Hh < j < n_q:
+                        q_ = ql[j][c]
+                        pa *= (1.0 - q_) if q_ < 1.0 else 0.0
+                if pa < (cfg.direct_hunt_alive if alive is None else alive):
+                    continue
+                k0 = next(k for k in range(4) if nbr[p0][k] == path[0])
+                return k0, path, pa
+        return None
 
     def _level_clock(self, state, now, nd):
         """v16: (seconds left on the level clock, final level?) from the board's first-seen time."""
@@ -2106,6 +2292,35 @@ class V14MazePlanner(JunctionMazePlanner):
                 st["ctr"] = 0
             seen[c] = now
         return st["ctr"]
+
+    def _l45_cfg(self, state):
+        """A copy of the config with the L4/L5 SAFETY overrides (V14Config.l45_safety), or None (off, not L4/L5, or
+        the key latency is not high: see ``_l45_latency_ok``)."""
+        cfg = self.v14
+        if (not getattr(cfg, "l45_safety", False) or not self._l45_latency_ok()
+                or self._level_no(state) not in (4, 5)):
+            return None
+        hot = copy.copy(cfg)
+        hot.gold_h_strict = int(cfg.gold_h_strict or cfg.h_strict)     # diamond must-take keeps the base filter
+        hot.margin_l45 = max(int(cfg.margin_l45), int(cfg.l45_margin))
+        hot.terr_w = max(float(cfg.terr_w), float(cfg.l45_terr_w))
+        hot.pocket_w = max(float(cfg.pocket_w), float(cfg.l45_pocket_w))
+        hot.death_floor = max(float(cfg.death_floor), float(cfg.l45_death_floor))
+        hot.h_strict = max(int(cfg.h_strict), int(cfg.l45_h_strict))
+        hot.h_hard = max(int(cfg.h_hard), int(cfg.l45_h_hard))
+        self.v14stats["l45"] = self.v14stats.get("l45", 0) + 1
+        return hot
+
+    def _l45_latency_ok(self) -> bool:
+        """L4/L5 safety only at high key latency: the host's measured ``delay_hint_ms`` >= l45_min_delay_ms; with no
+        measurement yet, the host fallback ``l45_hint`` (profile / platform default; None = off)."""
+        d = getattr(self, "delay_hint_ms", None)
+        if d is not None:
+            try:
+                return float(d) >= float(self.v14.l45_min_delay_ms)
+            except (TypeError, ValueError):
+                pass
+        return bool(getattr(self, "l45_hint", None))
 
     def _level_no(self, state) -> int:
         """rev3: level number from the board size (21x15: HUD-clock estimate, else 1); 0 = unknown board size

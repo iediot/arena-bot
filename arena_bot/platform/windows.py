@@ -477,6 +477,19 @@ class WindowsDesktopIO(GuardedDesktopIO):
     :class:`NativeUnavailableError` off Windows."""
 
     platform_name = "windows"
+    # 1.5 frame pixels per CSS pixel instead of the Retina 2.0: on a 100 % desktop the 2x upscaled Maze frames
+    # (~2.3 MP) held the loop at ~110 ms per frame. Live A/B on Windows (6 vs 9 games): 1.5x gave 83 ms frames,
+    # 31 % instead of 39 % of frames waiting for a turn to show (blue flames eaten per edible window 1.16 vs 0.68,
+    # together with the v14 hunt target lead),
+    # with the board still recognised (cell pitch ~41 px, inside the 25-50 px the recognisers are tested on).
+    # ``$ARENA_NATIVE_DPR`` still overrides it (2 = the previous behaviour).
+    DEFAULT_NATIVE_DPR = 1.5
+    # Maze on Windows: play around a small obscured patch (live: ~1 frame veto per 1-2 min with no key for up to
+    # 5 s), run the L4/L5 safety levers until the key latency is measured (live ~0.4 s key-to-screen), and hunt
+    # blue flames directly (live: 1.16 instead of 0.68 flames eaten per edible window, with the faster capture).
+    MAZE_SMALL_PATCH = True
+    MAZE_L45_SAFETY = True
+    MAZE_DIRECT_HUNT = True
     DEFAULT_TARGET = "chrome.exe"
     DEFAULT_FAMILY = ("chrome.exe", "msedge.exe")
     WINDOW_CLASS_PREFIX = "Chrome_WidgetWin_"

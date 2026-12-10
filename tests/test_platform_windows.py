@@ -389,15 +389,21 @@ class WindowsCaptureTest(unittest.TestCase):
         frame = io.capture((10, 20, 300, 200))
         self.assertEqual(frame.shape, (200, 300, 3))
         self.assertEqual(g.calls, [(10, 20, 300, 200)])
-        native = io.capture((10, 20, 300, 200), native=True)     # 100 %: upscaled to ~2 px per CSS px
-        self.assertEqual(native.shape, (400, 600, 3))
-        self.assertEqual(io.last_capture_scale, (2.0, 2.0))
-        native = io.capture((1920, 0, 300, 300), native=True)    # 150 %
-        self.assertEqual(native.shape, (400, 400, 3))
+        native = io.capture((10, 20, 300, 200), native=True)     # 100 %: upscaled to ~1.5 px per CSS px
+        self.assertEqual(native.shape, (300, 450, 3))
+        self.assertEqual(io.last_capture_scale, (1.5, 1.5))
+        native = io.capture((1920, 0, 300, 300), native=True)    # 150 %: already 1.5 px per CSS px
+        self.assertEqual(native.shape, (300, 300, 3))
         api.scales[1920] = 2.0
         native = io.capture((1920, 0, 300, 300), native=True)    # 200 %: already dense enough
         self.assertEqual(native.shape, (300, 300, 3))
         self.assertEqual(io.last_capture_scale, (1.0, 1.0))
+
+    def test_native_density_env_override(self):
+        api, g = FakeWin32(), FakeGrabber()
+        with mock.patch.dict(os.environ, {"ARENA_NATIVE_DPR": "2"}):
+            io = win.WindowsDesktopIO(api=api, grabber=g)
+        self.assertEqual(io.capture((10, 20, 300, 200), native=True).shape, (400, 600, 3))
 
     def test_native_resampling_can_be_disabled(self):
         api, g = FakeWin32(), FakeGrabber()

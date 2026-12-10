@@ -627,10 +627,22 @@ class Recorder:
         self.event("rec_stats", why=why, ticks=self.cost_n, mean_ms=round(self.cost_s * 1000 / n, 4),
                    max_ms=round(self.cost_max * 1000, 3), hist_ms=dict(zip(("<.25", "<.5", "<1", ">=1"),
                                                                          self.cost_hist)),
-                   errors=self.errors, last_error=self.last_error, flushes=self.flushes, slow=self.slow[-10:])
+                   errors=self.errors, last_error=self.last_error, flushes=self.flushes, slow=self.slow[-10:],
+                   ctl=self._ctl_counts())
+
+    def _ctl_counts(self):
+        """Turn-key diagnostics of the last controller seen (pre-send rejections, misses, repeats)."""
+        c = getattr(self, "_last_ctl", None)
+        c = getattr(c, "active", c)
+        if c is None:
+            return None
+        return dict(presend_reject=dict(getattr(c, "presend_reject", None) or {}),
+                    presend_acks=getattr(c, "presend_acks", 0), presend_missed=getattr(c, "presend_missed", 0),
+                    missed_turns=getattr(c, "missed_turns", 0), bend_repeats=getattr(c, "bend_repeats", 0))
 
     # ------------------------------------------------------------------ hooks
     def tick(self, ctl, observation, now, frame, decision, cms):
+        self._last_ctl = ctl
         c0 = time.perf_counter()
         try:
             self._tick(ctl, observation, now, frame, decision, cms)
