@@ -60,6 +60,14 @@ def walk(start_x=3, y=5, n=3, steps=8, food=(15, 5)):
 
 
 class FlowControllerPath(unittest.TestCase):
+    # v17: the v1 planner path (the core is off here; test_flow_v17.CoreInController covers the core path)
+    def setUp(self):
+        self._core0 = Controller.FLOW_CORE_V17
+        Controller.FLOW_CORE_V17 = False
+
+    def tearDown(self):
+        Controller.FLOW_CORE_V17 = self._core0
+
     def make(self, states, delay=None):
         return Controller(VisionConfig(), kind='flow', tracker=ScriptTracker(states), input_delay_ms=delay,
                           max_missed_steps=2)
@@ -256,7 +264,7 @@ class SettingsAndLockTest(unittest.TestCase):
     def test_names(self):
         self.assertEqual(appinfo.APP_NAME, 'Arena Bot')
         self.assertEqual(appinfo.GAME_LABELS, {'maze': 'Maze', 'flow': 'Snake'})
-        self.assertTrue(appinfo.version_line().startswith('1.2.0'))
+        self.assertTrue(appinfo.version_line().startswith('1.3.0'))
 
     def test_one_lock_for_both_games(self):
         # The lock path does not depend on the game: a Maze bot and a Snake bot exclude each other.

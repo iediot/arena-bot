@@ -44,6 +44,8 @@ FRAME_KEYS = {
     "fd": "food cells", "ob": "obstacle / unknown sprite cells", "pg": "head tween progress",
     "fc": "forecast head used by the planner", "pc": "planner ran", "m": "planner mode", "why": "planner reason",
     "cand": "planner candidates [dir, score, note]", "pms": "planner ms", "d": "decided direction",
+    "rp": "v17 core replan event", "lvl": "core route robustness level (3 late+early, 2 late, 1 early landing fatal (v18) or wall turn (v17), 0 on time)",
+    "st": "v17 progress-monitor stage", "ch": "v17 chained second key", "kz": "v17 key schedule [x, y, dir, chained]",
     "dr": "controller reason", "k": "key sent", "kt": "key time", "dly": "input delay ms",
     "per": "tick period ms", "tk": "ms per cell (timing)", "hz": "forecast horizon cells", "cms": "controller ms",
     "it": "item target chosen by the planner [cell, kind] (v3)",
@@ -97,6 +99,9 @@ class FlowRecorder:
             self.reset()
             rec.event("game_start_flow", planner=type(planner).__name__ if planner is not None else "legacy",
                       controller_planner=getattr(ctl, "FLOW_PLANNER", None))
+        core = getattr(planner, "core17", None) if getattr(ctl, "FLOW_CORE_V17", False) else None
+        if core is not None:
+            planner = core              # v17: the core's stats, mode and reason are the planner fields
         if rec.t0 is None:
             return
         mono = rec.now
@@ -176,6 +181,17 @@ class FlowRecorder:
                         r["pms"] = round(ms, 2)
                     if fc is not None and fc.snake and fc.snake[0] != snake[0]:
                         r["fc"] = [fc.snake[0][0], fc.snake[0][1]]
+                    cd = getattr(ctl, "flow_core_dec", None) if core is not None else None
+                    if cd is not None:
+                        if cd.replan:
+                            r["rp"] = cd.replan
+                        r["lvl"] = cd.level
+                        if cd.stage:
+                            r["st"] = cd.stage
+                        if cd.chain:
+                            r["ch"] = cd.chain
+                        if cd.keys:
+                            r["kz"] = [[k[0][0], k[0][1], k[1], int(k[2])] for k in cd.keys[:4]]
                 rec.planner_calls = calls
             err = st.get("errors", 0) or 0
             if err != rec.planner_err:

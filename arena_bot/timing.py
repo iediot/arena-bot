@@ -111,7 +111,11 @@ def _step_direction(state: GameState, a: Cell, b: Cell) -> Optional[Direction]:
 
 
 def _heading(state: GameState) -> Direction:
-    """Latest movement direction: neck -> head when visible, else state.direction."""
+    """Latest movement direction: neck -> head when visible, else state.direction.
+
+    v17 (Snake only; Maze states never set it): a state marked ``turn_seen`` already shows the new heading."""
+    if getattr(state, "turn_seen", False):
+        return state.direction
     if len(state.snake) >= 2:
         d = _step_direction(state, state.snake[1], state.snake[0])
         if d is not None:
@@ -262,6 +266,18 @@ class InputTiming:
             return
         prev, prev_time = self._last_state, self._last_obs_time
         self._last_state, self._last_obs_time = state, now
+        if (getattr(state, "turn_seen", False) and prev is not None and prev.snake
+                and state.snake[0] == prev.snake[0] and self._pending_dir is not None):
+            # v17 (Snake): the turn is under way in the corner cell; acknowledge it now (no tick sample)
+            if _heading(state) == self._pending_dir:
+                upper = (now - self._pending_time) * 1000.0
+                lower = max(0.0, ((prev_time if prev_time is not None else now) - self._pending_time) * 1000.0)
+                self._delay_samples.append(upper)
+                self.last_ack_window_ms = (min(lower, upper), upper)
+                self.acknowledged += 1
+                self.turn_seen_acks = getattr(self, "turn_seen_acks", 0) + 1
+                self.clear_pending()
+            return
         if prev is None or not prev.snake or state.snake[0] == prev.snake[0]:
             return  # first frame or no head movement: nothing to learn
 

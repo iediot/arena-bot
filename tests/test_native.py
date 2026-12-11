@@ -357,6 +357,24 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(calls, [(2, (60, 10, 30, 20))])
         self.assertEqual(out.shape, (20, 30, 3))
 
+    def test_prefer_display_capture_goes_first(self):
+        # set by DeadlineCapture after a stuck window-list call: the per-display API is tried first
+        q = FakeQuartz()
+        calls = []
+
+        def by_display(did, rect):
+            calls.append((did, rect))
+            return FakeImage(np.full((rect[3] * 2, rect[2] * 2, 3), 5, np.uint8))
+
+        q.CGDisplayCreateImageForRect = by_display
+        io, _, _ = make_io(quartz=q)
+        io.capture((10, 10, 30, 20))
+        self.assertEqual((len(q.capture_calls), calls), (1, []))
+        io.prefer_display_capture = True
+        out = io.capture((10, 10, 30, 20))
+        self.assertEqual((len(q.capture_calls), calls), (1, [(1, (10, 10, 30, 20))]))
+        self.assertEqual(out.shape, (20, 30, 3))
+
     def test_short_buffer_rejected(self):
         img = FakeImage(np.zeros((4, 4, 3), np.uint8))
         img.data = img.data[:10]

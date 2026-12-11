@@ -46,6 +46,7 @@ from .platform.macos import (  # noqa: F401
     ARROW_KEYCODES,
     ESCAPE_KEYCODE,
     FAST_CONVERT,
+    DeadlineCapture,
     DesktopIO,
     _app_executable,
     _buffer_bytes,
@@ -58,6 +59,7 @@ from .platform.macos import (  # noqa: F401
 
 __all__ = [
     "ARROW_KEYCODES",
+    "DeadlineCapture",
     "ESCAPE_KEYCODE",
     "DesktopIO",
     "DryRunIO",

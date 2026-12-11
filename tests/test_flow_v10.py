@@ -41,7 +41,11 @@ class TightTurnTests(unittest.TestCase):
         st = GameState(21, 14, ((14, 12), (15, 12), (16, 12)), frozenset([(12, 13)]), frozenset(), D.LEFT, False)
         self.assertEqual(FlowPlanner().choose(st).direction, D.LEFT)
         FlowPlanner.AVOID_TIGHT = False
-        self.assertEqual(FlowPlanner().choose(st).direction, D.DOWN)
+        sf, FlowPlanner.STRAIGHT_FIRST = FlowPlanner.STRAIGHT_FIRST, False     # v14 tie-break pinned off here
+        try:
+            self.assertEqual(FlowPlanner().choose(st).direction, D.DOWN)
+        finally:
+            FlowPlanner.STRAIGHT_FIRST = sf
 
     def test_unavoidable_u_still_plans(self):
         # boxed in: the only way to the food is the U

@@ -31,6 +31,16 @@ class GameState:
     wrap: bool = False
     confidence: float = 1.0
     timestamp: float = field(default_factory=time.monotonic)
+    # v17 (Snake): the head sprite has left the line of its cell sideways, so the turn is under way although the
+    # rounded head cell is still the corner; ``direction`` is then the new heading (see iqos_flow.TURN_SEEN_V17)
+    turn_seen: bool = False
+    # v18 (Snake): the board-area image is identical to the previous frame (a capture or display freeze, not a
+    # server stall), and how long the identical images have lasted (iqos_flow.FROZEN_V18)
+    display_frozen: bool = False
+    frozen_s: float = 0.0
+    # v18 (Snake): the head jumped 2 or more cells since the previous recognised frame (a freeze catch-up); the
+    # heading is the head triangle's and the tick phase should be re-anchored (iqos_flow.JUMP_V18)
+    jumped: bool = False
 
     def neighbor(self, cell: Cell, direction: Direction) -> Cell | None:
         dx,dy=direction.delta

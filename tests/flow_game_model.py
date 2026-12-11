@@ -43,6 +43,7 @@ class FlowGameModel:
     seed: int = 0
     start: tuple = (5, 6)
     item_rate: float = 0.0          # chance that eating food spawns a bonus item (live: ~0.45)
+    speed_factor: float = 1.5       # the lightning's speed-up (live v12-v14: x1.43)
     item_kinds: tuple = ("extra10", "extra50", "triple", "shield", "shrink", "speed", "freeze")
     item_life_s: float = 5.5
     tail_solid: bool = False        # the cell the tail occupies is fatal to enter (IQOS Flow, live v5)
@@ -128,7 +129,7 @@ class FlowGameModel:
         return self.effects.get(kind, -1.0) > t
 
     def _tick_s(self, t):
-        return self.tick_ms / 1000.0 / (1.5 if self._active("speed", t) else 1.0)
+        return self.tick_ms / 1000.0 / (self.speed_factor if self._active("speed", t) else 1.0)
 
     def _server_tick(self, t):
         self.now = t

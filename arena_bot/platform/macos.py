@@ -77,6 +77,7 @@ from .base import (
 __all__ = [
     "ARROW_KEYCODES",
     "ESCAPE_KEYCODE",
+    "DeadlineCapture",
     "DesktopIO",
     "begin_activity",
     "end_activity",
@@ -489,6 +490,12 @@ class DesktopIO:
         errors: list[str] = []
         rect = q.CGRectMake(x, y, w, h)
 
+        if getattr(self, "prefer_display_capture", False):
+            # set by DeadlineCapture after a stuck CGWindowListCreateImage call: the per-display API first
+            image = self._capture_by_display(x, y, w, h, displays, errors)
+            if image is not None:
+                return image
+
         create = getattr(q, "CGWindowListCreateImage", None)
         if create is not None:
             try:
@@ -504,20 +511,10 @@ class DesktopIO:
             except Exception as exc:  # removed/obsoleted symbol on newer macOS
                 errors.append(f"CGWindowListCreateImage failed: {exc}")
 
-        by_display = getattr(q, "CGDisplayCreateImageForRect", None)
-        if by_display is not None:
-            roi_rect = Rect(x, y, w, h)
-            for did, bounds in displays:
-                if bounds.contains(roi_rect):
-                    try:
-                        local = q.CGRectMake(x - bounds.x, y - bounds.y, w, h)
-                        image = by_display(did, local)
-                        if image is not None:
-                            return image
-                        errors.append("CGDisplayCreateImageForRect returned nil")
-                    except Exception as exc:
-                        errors.append(f"CGDisplayCreateImageForRect failed: {exc}")
-                    break
+        if not getattr(self, "prefer_display_capture", False):
+            image = self._capture_by_display(x, y, w, h, displays, errors)
+            if image is not None:
+                return image
 
         image = self._capture_screencapturekit(x, y, w, h, errors)
         if image is not None:
@@ -526,6 +523,26 @@ class DesktopIO:
         if self._preflight("CGPreflightScreenCaptureAccess") is not True:
             raise NativePermissionError(_CAPTURE_HELP + " (" + "; ".join(errors or ["no capture API available"]) + ")")
         raise NativeError("screen capture failed: " + "; ".join(errors or ["no capture API available"]))
+
+    def _capture_by_display(self, x: int, y: int, w: int, h: int, displays: list[tuple[int, Rect]],
+                            errors: list[str]) -> Any:
+        """``CGDisplayCreateImageForRect`` on the display that holds the whole ROI; None if it is unavailable."""
+        q = self.quartz
+        by_display = getattr(q, "CGDisplayCreateImageForRect", None)
+        if by_display is None:
+            return None
+        roi_rect = Rect(x, y, w, h)
+        for did, bounds in displays:
+            if bounds.contains(roi_rect):
+                try:
+                    image = by_display(did, q.CGRectMake(x - bounds.x, y - bounds.y, w, h))
+                    if image is not None:
+                        return image
+                    errors.append("CGDisplayCreateImageForRect returned nil")
+                except Exception as exc:
+                    errors.append(f"CGDisplayCreateImageForRect failed: {exc}")
+                break
+        return None
 
     def _capture_screencapturekit(self, x: int, y: int, w: int, h: int, errors: list[str]) -> Any:
         """Last-resort fallback: ScreenCaptureKit (macOS 15.2+), if its PyObjC package is installed.
@@ -1326,3 +1343,121 @@ def reduce_motion() -> Any:
         return bool(NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion())
     except Exception:
         return None
+
+
+class DeadlineCapture:
+    """``io.capture`` on a worker thread, waited for with a deadline (used for Snake on macOS).
+
+    A single CGWindowListCreateImage call can block for many seconds (a WindowServer IPC timeout; one live round
+    lost 30 s this way), and no key could go out meanwhile. ``capture`` returns the frame, re-raises the capture's
+    own exception, or returns None when the frame did not come within ``deadline_s`` (the caller treats that as a
+    frozen frame and keeps steering; key taps do not depend on the capture). While the worker is still busy with an
+    old call, None comes back at once. A worker stuck for ``restart_s`` is abandoned (its result is dropped when it
+    returns) and a fresh one starts, asking the io for the per-display capture API first
+    (``prefer_display_capture``). At most ``max_abandoned`` stuck workers are left behind.
+    """
+
+    def __init__(self, io: Any, deadline_s: float = 0.25, restart_s: float = 1.0, max_abandoned: int = 4,
+                 on_event: Any = None, clock: Any = time.monotonic):
+        self.io = io
+        self.deadline_s = float(deadline_s)
+        self.restart_s = float(restart_s)
+        self.max_abandoned = int(max_abandoned)
+        self.on_event = on_event
+        self.clock = clock
+        self.timeouts = 0
+        self.restarts = 0
+        self.abandoned = 0
+        self._lock = threading.Lock()
+        self._gen = 0
+        self._busy_since: Optional[float] = None
+        self._stuck_since: Optional[float] = None     # first missed deadline of the current outage
+        self._job: Optional[dict] = None
+        self._wake = threading.Condition(self._lock)
+        self._start_worker()
+
+    # -- worker ------------------------------------------------------------------
+    def _start_worker(self, gen: Optional[int] = None) -> None:
+        if gen is None:
+            self._gen += 1
+            gen = self._gen
+        th = threading.Thread(target=self._run, args=(gen,), name=f"capture-{gen}", daemon=True)
+        th.start()
+
+    def _run(self, gen: int) -> None:
+        while True:
+            with self._lock:
+                while self._gen == gen and (self._job is None or self._job.get("taken")):
+                    self._wake.wait(0.5)
+                if self._gen != gen:
+                    return
+                job = self._job
+                job["taken"] = True
+            try:
+                job["frame"] = self.io.capture(job["roi"], **job["kw"])
+            except BaseException as exc:  # handed to the caller
+                job["error"] = exc
+            with self._lock:
+                if self._gen != gen:
+                    return                              # abandoned while stuck: the result is dropped
+                job["done"].set()
+
+    @property
+    def stuck_s(self) -> float:
+        """Seconds since the first missed deadline of the current outage (0 when frames come)."""
+        return 0.0 if self._stuck_since is None else max(0.0, self.clock() - self._stuck_since)
+
+    def _event(self, ev: str, **kw: Any) -> None:
+        if self.on_event is not None:
+            try:
+                self.on_event(ev, **kw)
+            except Exception:
+                pass
+
+    def capture(self, roi: Any, **kw: Any) -> Optional[np.ndarray]:
+        now = self.clock()
+        with self._lock:
+            job = self._job
+            if job is not None and not job["done"].is_set():
+                # the previous call is still running
+                if now - job["t0"] >= self.restart_s and self.abandoned < self.max_abandoned:
+                    self.abandoned += 1
+                    self.restarts += 1
+                    try:
+                        self.io.prefer_display_capture = True
+                    except Exception:
+                        pass
+                    self._job = None
+                    self._event("capture_restart", stuck_s=round(now - job["t0"], 3), n=self.restarts)
+                    self._gen += 1
+                    restart = self._gen
+                else:
+                    return None
+            else:
+                restart = 0
+        if restart:
+            self._start_worker(restart)
+        done = threading.Event()
+        job = {"roi": roi, "kw": kw, "t0": now, "done": done}
+        with self._lock:
+            self._job = job
+            self._wake.notify_all()
+        if not done.wait(self.deadline_s):
+            self.timeouts += 1
+            if self._stuck_since is None:
+                self._stuck_since = now
+            self._event("capture_timeout", deadline_s=self.deadline_s, n=self.timeouts)
+            return None
+        with self._lock:
+            self._job = None
+        if self._stuck_since is not None:
+            self._event("capture_back", stuck_s=round(self.clock() - self._stuck_since, 3))
+            self._stuck_since = None
+        if "error" in job:
+            raise job["error"]
+        return job["frame"]
+
+    def close(self) -> None:
+        with self._lock:
+            self._gen += 1
+            self._wake.notify_all()

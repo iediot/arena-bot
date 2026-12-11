@@ -1,9 +1,10 @@
-"""Arena Bot window: a Maze | Snake toggle, Start and Stop, a status line and a version label.
+"""Arena Bot window: an Auto | Maze | Snake toggle, Start and Stop, a status line and a version label.
 
 ``SimpleWindow`` keeps every widget, method and behaviour of
 :class:`arena_bot.app.MainWindow` (profile/preset handling, keyboard intent,
 countdown + Chrome focus, Esc, input guards, no autostart) as hidden internals.
-The visible window holds the game toggle (Maze | Snake, disabled while running,
+The visible window holds the game toggle (Auto | Maze | Snake, disabled while running;
+Auto, the default, plays whichever game is open and switches with it (v15, arena_bot.game_detect);
 remembered in settings.json, see ``platform.paths``), the two
 fixed-size action buttons Start and Stop, a status line and a muted version
 label. A launcher's ``--profile`` (or ``--game``) picks the game at startup.
@@ -14,6 +15,7 @@ carries the state ("Arena Bot — Maze — Running", "Paused: <reason>",
 from __future__ import annotations
 
 from contextlib import contextmanager
+import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
@@ -21,14 +23,15 @@ from PySide6.QtWidgets import (QBoxLayout, QCheckBox, QHBoxLayout, QLabel, QPush
                                QScrollArea, QSizePolicy, QSplitter, QWidget)
 
 from .app import ROOT, MainWindow
-from .appinfo import (APP_NAME, APP_VERSION, GAME_LABELS, MAZE_PLANNER_TAG, SNAKE_PLANNER_TAG, remember_game,
-                      remembered_game, version_line)
+from .appinfo import (APP_NAME, APP_VERSION, GAME_LABELS, MAZE_PLANNER_TAG, SNAKE_PLANNER_TAG, remember_auto,
+                      remember_game, remembered_auto, remembered_game, version_line)
 from .instance_lock import InstanceLock
 from .profile import Profile
 
 PRESETS = {'flow': ROOT/'profiles'/'iqos-flow.json',
            'maze': ROOT/'profiles'/'iqos-maze.json'}
 GAME_NAMES = ('Flow Snake', 'Maze Pac-Man')
+TOGGLE_LABELS = {'auto': 'Auto', **GAME_LABELS}
 LOCAL, OBSERVE, KEYBOARD = 0, 1, 2
 
 
@@ -42,6 +45,10 @@ class SimpleWindow(MainWindow):
     TITLE_CUE_MAX = 72
     _stop_reason = None      # last say() text: shown as "Stopped: <reason>" once input is off
     _pause = None            # worker "Paused · <reason>" status while running
+    auto_mode = False        # v15: Auto (play whichever game is open); main() restores the remembered choice
+    AUTO_SWITCH_LIMIT = (4, 60.0)    # at most 4 automatic game switches per 60 s, then stop
+    _switching = False
+    _switch_times = ()
     SINGLE_INSTANCE = True   # only one bot process (either game) may drive the keyboard (flock taken on Start, freed on Stop/exit)
     _instance_lock = None
 
@@ -176,11 +183,11 @@ class SimpleWindow(MainWindow):
         self.game_group = QButtonGroup(self)
         self.game_group.setExclusive(True)
         self.game_buttons = {}
-        for game in ('maze', 'flow'):
-            b = QPushButton(GAME_LABELS[game])
+        for game in ('auto', 'maze', 'flow'):
+            b = QPushButton(TOGGLE_LABELS[game])
             b.setCheckable(True)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setAccessibleName(f'Game: {GAME_LABELS[game]}')
+            b.setAccessibleName(f'Game: {TOGGLE_LABELS[game]}')
             b.setStyleSheet(self.TOGGLE_STYLE.format())
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             self.game_group.addButton(b)
@@ -240,7 +247,7 @@ class SimpleWindow(MainWindow):
         buttons = getattr(self, 'game_buttons', None)
         if not buttons:
             return
-        kind = self.kind()
+        kind = 'auto' if self.auto_mode else self.kind()
         for game, b in buttons.items():
             b.blockSignals(True)
             b.setChecked(game == kind)
@@ -248,17 +255,50 @@ class SimpleWindow(MainWindow):
             b.blockSignals(False)
 
     def choose_game(self, game, force=False):
-        """Toggle Maze | Snake while Stopped: loads that game's preset (profile + planner) and remembers it."""
-        if self.running or game not in GAME_LABELS:
+        """Toggle Auto | Maze | Snake while Stopped. Maze/Snake load that game's preset (profile + planner); Auto
+        keeps the last game's preset and lets the worker switch to the game that is open. The choice is remembered."""
+        if self.running or game not in GAME_LABELS and game != 'auto':
             self._sync_toggle()
             return
+        self.auto_mode = game == 'auto'
+        remember_auto(self.auto_mode)
+        if not self.auto_mode:
+            self.load_game(game, force)
+        self._sync_toggle()
+        self.refresh_title()
+
+    def load_game(self, game, force=False):
+        """Load ``game``'s preset (Maze/Snake) and remember it as the last game; Auto mode is not changed."""
         if game != self.kind() or force:
             with self._guard():
                 self.variant.setCurrentIndex(0 if game == 'flow' else 1)
             self.apply_preset()
         remember_game(game)
-        self._sync_toggle()
-        self.refresh_title()
+
+    def worker_options(self):
+        return {'auto': self.auto_mode and self.mode.currentIndex() != LOCAL,
+                'countdown_s': 0 if self._switching else None}
+
+    def worker_finished(self):
+        worker = self.worker
+        switch = getattr(worker, 'switch_to', None) if worker is not None else None
+        if worker is not None and worker.cancel.is_set():
+            switch = None                 # Stop/Esc won the race: stay stopped
+        super().worker_finished()
+        if switch not in GAME_LABELS or not self.auto_mode or self.running:
+            return
+        now = time.monotonic()
+        count, window = self.AUTO_SWITCH_LIMIT
+        self._switch_times = tuple(t for t in self._switch_times if now - t < window) + (now,)
+        if len(self._switch_times) > count:
+            self.say('The open game keeps changing · press Start')
+            return
+        self.load_game(switch)
+        self._switching = True
+        try:
+            self.start_bot()            # the game window is already in front: no countdown
+        finally:
+            self._switching = False
 
     def _fit_buttons(self):
         """Buttons have a fixed size; kept for callers of the old resizable layout."""
@@ -355,6 +395,8 @@ class SimpleWindow(MainWindow):
 
     # ------------------------------------------------------------ title cue
     def title_base(self):
+        if self.auto_mode:
+            return f"{APP_NAME} — Auto ({GAME_LABELS[self.kind()]})"
         return f"{APP_NAME} — {GAME_LABELS[self.kind()]}"
 
     def refresh_title(self):
@@ -373,7 +415,8 @@ class SimpleWindow(MainWindow):
             self.setWindowTitle(title)
         line = getattr(self, 'status_line', None)
         if line is not None:
-            text = cue if cue != 'Stopped' else f'Ready · show {GAME_LABELS[self.kind()]} and press Start'
+            shown = 'Maze or Snake' if self.auto_mode else GAME_LABELS[self.kind()]
+            text = cue if cue != 'Stopped' else f'Ready · show {shown} and press Start'
             if line.text() != text:
                 line.setText(text)
         self._sync_toggle()
@@ -491,8 +534,11 @@ def main():
             window.apply_profile(Profile.load(args.profile))
         except Exception as exc:
             window.say(str(exc))
+    elif args.game:
+        window.choose_game(args.game, force=True)
     else:
-        window.choose_game(args.game or remembered_game(), force=True)
+        window.load_game(remembered_game(), force=True)
+        window.choose_game('auto' if remembered_auto() else remembered_game())
     app.aboutToQuit.connect(window.shutdown)
     window.show()
     return app.exec()

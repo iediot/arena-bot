@@ -78,6 +78,91 @@ LOGICAL_BOARD_ROI = (124, 359, 456, 304)      # x, y, w, h in logical screen px 
 _CARDINAL_MOD120 = {Direction.RIGHT: 0.0, Direction.DOWN: 30.0, Direction.LEFT: 60.0, Direction.UP: 90.0}
 _DIR_BY_DELTA = {d.delta: d for d in Direction}
 
+# v17: turn perception lag (rec-analysis/flow-grid-check.md, section 6). The head cell is the rounded sprite position
+# and the heading came from neck -> head, so a turn showed only when the sprite was half-way to the next cell: 0.43
+# cell (~80 ms) late on all 2,804 turns of 8 live rounds. The acknowledgement waited for it, and a second key sent
+# after it landed one cell late 58 % of the time (14/24; chained: 10 %). When the head sprite is TURN_SEEN_OFF cell or
+# more off the line of its cell, across the neck -> head heading, the heading is that side and the state is marked
+# ``turn_seen`` (progress then reads along the new heading). Timing uses it for the heading, the ack and the landing.
+TURN_SEEN_V17 = True
+BOARD_ASPECT_TOL = 0.03
+# v18: the board's bright border line must be seen at both the left and the right inner edge (when that side of the
+# image is not cut). Live v17 151141 played 293 s on a board whose left column was covered: the background span
+# started one column late, the aspect was off by 2.8 % (inside the 3 % tolerance) and food in column 0 was never
+# seen (19 no-food loops).
+BORDER_CHECK_V18 = True
+BORDER_GAIN = 35.0
+# v18.1: the border line is checked only when the board is (re)located (``locate_board_cut(check_border=True)`` and
+# geometry.full_grid in the app's board search), never per frame. The helmet hides the border for ~3.3 s and blinks it
+# for 1-2 s more: per frame that raised ``board_edge_missing`` (not a blind reason), the controller suspended and the
+# snake ran unsteered through the wrap into itself or a bar (live v18: 18 of 22 deaths, v18-live/deaths.md). A
+# missing border is the helmet state again, as in v17 (flow_items.ShieldBorder: walls wrap). The per-frame result is
+# kept as ``FlowDetection.edge_missing`` (diagnostic only, never a failure).
+BORDER_PER_FRAME_V18 = False
+TURN_SEEN_OFF = 0.2
+
+# ---- v18 perception. Each switch defaults on.
+# C1: the board-area image is byte-identical to the previous frame's (a capture or display freeze: live v17 had 32
+# mid-game freezes of 0.3-1.3 s, 3 deaths). The tracker repeats the previous state marked ``display_frozen`` /
+# ``frozen_s`` instead of re-reading the same pixels (a frame without a state is recognised as before).
+FROZEN_V18 = True
+FROZEN_STRIDE = 4                  # sampled every 4th pixel (the recorder's shots use the same grid)
+# C2: after a head jump of 2+ cells (the client catching up after a freeze) the static-ring filter is skipped, the
+# heading comes from the head triangle, a 2-cell continuity step goes through the cell that carries a ring, and the
+# state is marked ``jumped`` (live 161755: the rebuild invented a neck at (2,12), the bot sent a reverse key).
+JUMP_V18 = True
+# D1: full-grid check. ``FlowDetection.cut`` names an inferred side or a failed check (pitch x/y within 2 %, at least
+# 20.95 columns visible); the tracker counts consecutive cut frames and the app re-locates the board (151141: 293 s
+# on a board with column 0 44 % outside the ROI, food there never seen).
+GRID_CHECK_V18 = True
+GRID_PITCH_TOL = 0.02
+GRID_MIN_VISIBLE = 0.05            # cells of a column / row that may be missing
+CUT_RELOCATE_FRAMES = 10           # consecutive cut frames before the app re-locates (0: never)
+# "pitch" alone (x/y pitch 2-3 % apart; the v17 aspect check rejects > 3 %) is reported but does not count toward a
+# re-locate: on the recorded shots it flagged 40 % of two v14 rounds and 0.6 % of v17 shots on boards that were fine.
+CUT_PITCH_RELOCATE = False
+# D2: a length drop of more than one cell is confirmed only after a scissors pickup; otherwise the body is rebuilt from
+# the previous snake (continuity cover relaxed to DROP_COVER) and a still-unexplained drop needs DROP_CONFIRM
+# consistent frames. Rings within one cell of the dropped body are not food for DROP_FOOD_S (49 false drops in v17,
+# body rings read as food twice).
+DROP_GUARD_V18 = True
+DROP_COVER = 0.5
+DROP_CONFIRM = 4
+DROP_FOOD_S = 1.0
+SHRINK_PICKUP_S = 1.5              # a drop is expected this long after the head reached a scissors cell
+# D3: in the cell after a corner the sprite sits 0.2-0.47 cell off the line on the side opposite the old heading
+# (121 of 154 false turn_seen marks). That side needs TURN_SEEN_CORNER_OFF.
+TURN_CORNER_V18 = True
+TURN_SEEN_CORNER_OFF = 0.30
+# D4: a continuity tail cell with no ring on screen is dropped (8.9 % of shots had a phantom tail cell), and a fresh
+# read exactly one cell shorter that matches the previous snake advanced is accepted.
+TAIL_TIP_V18 = True
+TAIL_TIP_TOL = 0.9
+# D5: at length <= 2 a neck on the previous food cell, across the head triangle, is the food (151829 death); an item
+# kind changes only after KIND_HYST consecutive frames agree.
+NECK_FOOD_V18 = True
+KIND_HYST_V18 = True
+KIND_HYST = 3
+
+
+def turn_from_offset(base, hu, hv, cell, old=None):
+    """(direction, turn_seen): the side the head sprite has moved to across ``base``, if it is far enough.
+
+    ``old``: the heading before the neck (v18, TURN_CORNER_V18). When the neck is a corner (``old != base``) the
+    side opposite ``old`` needs TURN_SEEN_CORNER_OFF."""
+    if not TURN_SEEN_V17 or base is None:
+        return base, False
+    ox, oy = base.delta
+    perp = (hu - cell[0]) * abs(oy) + (hv - cell[1]) * abs(ox)
+    if abs(perp) < TURN_SEEN_OFF:
+        return base, False
+    s = 1 if perp > 0 else -1
+    nd = _DIR_BY_DELTA.get((s * abs(oy), s * abs(ox)))
+    if (TURN_CORNER_V18 and nd is not None and old is not None and old != base and nd == old.opposite
+            and abs(perp) < TURN_SEEN_CORNER_OFF):
+        return base, False
+    return (nd, True) if nd is not None else (base, False)
+
 
 @dataclass
 class IQOSFlowConfig:
@@ -230,6 +315,9 @@ class FlowDetection:
     barriers: tuple[Cell, ...] = ()        # v8: cells of recognised barrier bars (level 2+)
     cyan_excess: float = 0.0   # cyan area not explained by head + rings, in pitch^2
     items: tuple = ()          # ((cell, kind), ...) recognised bonus items / barriers (see flow_items)
+    turn_seen: bool = False    # v17: the head sprite has left its cell's line sideways (TURN_SEEN_V17)
+    cut: str = ""              # v18: inferred board side(s) / failed grid checks, e.g. "L,cols" (GRID_CHECK_V18)
+    edge_missing: bool = False  # v18.1: the border line was not seen at a side edge (helmet look); diagnostic only
 
 
 class FlowError(Exception):
@@ -384,18 +472,61 @@ def _span(frac: np.ndarray, thresh: float) -> tuple[int, int] | None:
     return int(idx[0]), int(idx[-1]) + 1
 
 
-def locate_board(rgb: np.ndarray, cfg: IQOSFlowConfig) -> tuple[int, int, int, int]:
+def border_edges_ok(rgb: np.ndarray, x0: int, y0: int, x1: int, y1: int, background) -> bool:
+    """v18: a column brighter than the background by ``BORDER_GAIN`` (the border line) lies within a few pixels of
+    both the left and the right inner edge, over the middle half of the rows."""
+    h, w = rgb.shape[:2]
+    bw = max(1, x1 - x0)
+    pad = max(2, int(round(bw * 0.012)))
+    ya, yb = y0 + (y1 - y0) // 4, y0 + 3 * (y1 - y0) // 4
+    if yb <= ya:
+        return True
+    ref = float(max(background)) + BORDER_GAIN
+
+    def side(a, b):
+        a, b = max(0, a), min(w, b)
+        if b <= a:
+            return True                     # the side is outside the image: nothing to check
+        col = rgb[ya:yb, a:b].astype(np.float32).max(-1).mean(0)
+        return bool((col >= ref).any())
+
+    return side(x0 - pad, x0 + pad) and side(x1 - pad, x1 + pad)
+
+
+def locate_board(rgb: np.ndarray, cfg: IQOSFlowConfig, check_border: bool = True) -> tuple[int, int, int, int]:
     """Inner playfield rectangle ``(x0, y0, x1, y1)`` (exclusive ends).
 
     The board must be visible on at least one side of each axis; a cut side is
     inferred from the calibrated aspect ratio.  Raises ``FlowError``.
+    ``locate_board_cut`` also returns the inferred side(s) (v18).
     """
+    return locate_board_cut(rgb, cfg, check_border)[0]
+
+
+def _grid_cut(w: int, h: int, x0: int, y0: int, x1: int, y1: int, cfg: IQOSFlowConfig, sides: list) -> str:
+    """v18 (GRID_CHECK_V18): inferred sides plus the failed full-grid checks, comma separated ("" = full grid)."""
+    cut = list(sides)
+    if GRID_CHECK_V18:
+        px, py = (x1 - x0) / cfg.cols, (y1 - y0) / cfg.rows
+        if py > 0 and abs(px / py - 1.0) > GRID_PITCH_TOL:
+            cut.append("pitch")
+        if px > 0 and (min(x1, w) - max(x0, 0)) / px < cfg.cols - GRID_MIN_VISIBLE:
+            cut.append("cols")
+        if py > 0 and (min(y1, h) - max(y0, 0)) / py < cfg.rows - GRID_MIN_VISIBLE:
+            cut.append("rows")
+    return ",".join(cut)
+
+
+def locate_board_cut(rgb: np.ndarray, cfg: IQOSFlowConfig, check_border: bool = True
+                     ) -> tuple[tuple[int, int, int, int], str]:
+    """``(locate_board rectangle, cut)``; ``cut`` names the side(s) inferred from the aspect ("L", "R", "T", "B")
+    and the failed grid checks ("pitch", "cols", "rows"), "" for a fully visible grid."""
     h, w = rgb.shape[:2]
     if cfg.roi is not None:
         x0, y0, x1, y1 = cfg.roi
         if x0 < 0 or y0 < 0 or x1 > w or y1 > h:
             raise FlowError("roi_outside_image")
-        return cfg.roi
+        return cfg.roi, ""
     bg = np.abs(rgb - np.asarray(cfg.background, dtype=np.int16)).max(-1) <= cfg.bg_tolerance
     if bg.mean() < 0.15:
         raise FlowError("board_not_found")
@@ -411,7 +542,7 @@ def locate_board(rgb: np.ndarray, cfg: IQOSFlowConfig) -> tuple[int, int, int, i
     if top_cut and bottom_cut and left_cut and right_cut:
         # image cropped exactly to the inner playfield (no border visible)
         if abs((w / h) / cfg.inner_aspect - 1.0) <= 0.03:
-            return 0, 0, w, h
+            return (0, 0, w, h), _grid_cut(w, h, 0, 0, w, h, cfg, [])
         raise FlowError("board_cut_off")
     if (top_cut and bottom_cut) or (left_cut and right_cut):
         raise FlowError("board_cut_off")
@@ -432,10 +563,15 @@ def locate_board(rgb: np.ndarray, cfg: IQOSFlowConfig) -> tuple[int, int, int, i
     bw, bh = x1 - x0, y1 - y0
     if bw < cfg.cols * 4 or bh < cfg.rows * 4:
         raise FlowError("board_too_small")
+    if (check_border and BORDER_CHECK_V18 and not (left_cut or right_cut)
+            and not border_edges_ok(rgb, x0, y0, x1, y1, cfg.background)):
+        raise FlowError("board_edge_missing")
     aspect = bw / bh
-    if abs(aspect / cfg.inner_aspect - 1.0) > 0.06:
+    # v17: 3 % (was 6 %): a board shrunk by one fully covered column (-4.8 %) is rejected; a lost row is +7.7 %
+    if abs(aspect / cfg.inner_aspect - 1.0) > BOARD_ASPECT_TOL:
         raise FlowError(f"board_aspect:{aspect:.3f}")
-    return x0, y0, x1, y1
+    sides = [s for s, c in (("L", left_cut), ("R", right_cut), ("T", top_cut), ("B", bottom_cut)) if c]
+    return (x0, y0, x1, y1), _grid_cut(w, h, x0, y0, x1, y1, cfg, sides)
 
 
 # --------------------------------------------------------------------------- recognizer
@@ -504,7 +640,8 @@ def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None) -> FlowDetection:
         rgb = _as_rgb_u8(rgb_in)
     except ValueError as exc:
         raise FlowError(f"invalid_image: {exc}") from None
-    roi = locate_board(rgb, cfg)
+    # v18: the border check runs after the overlay test (countdown / menu frames keep their reasons)
+    roi, cut = locate_board_cut(rgb, cfg, check_border=False)
     grid = _Grid(roi, cfg)
     if grid.pitch < 8:
         raise FlowError("board_too_small")
@@ -571,7 +708,11 @@ def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None) -> FlowDetection:
             overlay |= area > cfg.overlay_area * pitch * pitch
     if overlay:
         raise FlowError("overlay_or_unknown_large", FlowDetection(
-            roi, (grid.px, grid.py), None, (), tuple(unknown), unknown_boxes=tuple(unknown_boxes)))
+            roi, (grid.px, grid.py), None, (), tuple(unknown), unknown_boxes=tuple(unknown_boxes), cut=cut))
+    edge_missing = bool(BORDER_CHECK_V18 and roi[0] > 0 and roi[2] < rgb.shape[1]
+                        and not border_edges_ok(rgb, *roi, cfg.background))
+    if edge_missing and BORDER_PER_FRAME_V18:
+        raise FlowError("board_edge_missing")
 
     # ---- items: classify every unknown blob by its cell; teal items (helmet, scissors) are masked out of
     # the cyan layer so they are never mistaken for the head or body rings.
@@ -659,7 +800,8 @@ def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None) -> FlowDetection:
     explained = len(heads) * cfg.head_sprite_area + len(rings) * cfg.ring_sprite_area
     det = FlowDetection(roi, (grid.px, grid.py), heads[0] if len(heads) == 1 else None,
                         tuple(rings), tuple(unknown), unknown_boxes=tuple(unknown_boxes),
-                        cyan_excess=cyan_area - explained, items=tuple(items), barriers=tuple(barriers))
+                        cyan_excess=cyan_area - explained, items=tuple(items), barriers=tuple(barriers), cut=cut,
+                        edge_missing=edge_missing)
     if big_blob:
         raise FlowError("unknown_cyan_blob", det)
     if not heads:
@@ -863,13 +1005,16 @@ def _cell_level_chain(head: Sprite, pool: list[Sprite], cfg: IQOSFlowConfig, hin
 
 
 def assemble(det: FlowDetection, cfg: IQOSFlowConfig,
-             food_hint: Iterable[Cell] = ()) -> FlowDetection:
+             food_hint: Iterable[Cell] = (), after_jump: bool = False) -> FlowDetection:
     """Order the snake head-first, snap it to cells, classify food/obstacles.
 
     Rendering rules measured on recorded frames and relied upon here: every
     body ring is rotated like the head (the whole snake turns at once), food is
     always upright, and all segments tween in phase with the head.
+    ``after_jump`` (v18, JUMP_V18): the head jumped 2+ cells since the previous frame (freeze catch-up): the body
+    may be drawn cell-centred while the head tweens, so no static-ring filter, and the head triangle gives the heading.
     """
+    after_jump = bool(after_jump and JUMP_V18)
     head = det.head
     if head is None:
         raise FlowError("missing_head", det)
@@ -883,7 +1028,7 @@ def assemble(det: FlowDetection, cfg: IQOSFlowConfig,
     body_pool: list[Sprite] = []
     not_body: list[Sprite] = []
     for rg in det.rings:
-        static = head_mid and _offset(rg) < cfg.static_ring_offset
+        static = head_mid and _offset(rg) < cfg.static_ring_offset and not after_jump
         rotated_like_head = (head_angle is None or rg.angle is None or rg.strength < cfg.min_ring_strength
                              or _mod120_dist(rg.angle, head_angle) <= cfg.body_angle_tol)
         (body_pool if rotated_like_head and not static else not_body).append(rg)
@@ -968,12 +1113,21 @@ def assemble(det: FlowDetection, cfg: IQOSFlowConfig,
         direction = body_dir   # would point into its own neck: impossible, trust the body
     if direction is None:
         direction = body_dir
+    turn_seen = False
+    if after_jump and head_dir is not None and (body_dir is None or head_dir is not body_dir.opposite):
+        direction = head_dir   # v18: after a catch-up jump the triangle is drawn right, the neck may not be
+    elif body_dir is not None:
+        old = (_DIR_BY_DELTA.get(_delta(cells[2], cells[1], cols, rows, cfg.wrap))
+               if len(cells) > 2 else None)
+        nd, turn_seen = turn_from_offset(body_dir, head.u, head.v, cells[0], old)
+        if turn_seen:
+            direction = nd
     progress = 0.0
     if direction is not None:
         progress = (head.u - cells[0][0]) * direction.delta[0] + (head.v - cells[0][1]) * direction.delta[1]
     return replace(det, snake_sprites=tuple(chain), food_sprites=tuple(food_sprites),
                    snake=tuple(cells), food=tuple(food_cells), obstacles=tuple(sorted(obstacles)),
-                   direction=direction, head_direction=head_dir, progress=float(progress))
+                   direction=direction, head_direction=head_dir, progress=float(progress), turn_seen=turn_seen)
 
 
 def _delta(a: Cell, b: Cell, cols: int, rows: int, wrap: bool) -> Cell:
@@ -986,10 +1140,24 @@ def _delta(a: Cell, b: Cell, cols: int, rows: int, wrap: bool) -> Cell:
     return dx, dy
 
 
-def recognize(rgb: Any, cfg: IQOSFlowConfig | None = None, food_hint: Iterable[Cell] = ()) -> FlowDetection:
-    """``detect`` + ``assemble``; raises ``FlowError`` (with ``.reason``) on failure."""
+def recognize(rgb: Any, cfg: IQOSFlowConfig | None = None, food_hint: Iterable[Cell] = (),
+              prev_head: Cell | None = None) -> FlowDetection:
+    """``detect`` + ``assemble``; raises ``FlowError`` (with ``.reason``) on failure.
+    ``prev_head``: the previous frame's head cell; a head 2+ cells from it is a catch-up jump (JUMP_V18)."""
     cfg = cfg or IQOSFlowConfig()
-    return assemble(detect(rgb, cfg), cfg, food_hint)
+    det = detect(rgb, cfg)
+    return assemble(det, cfg, food_hint, after_jump=_head_jumped(det, prev_head, cfg))
+
+
+def _head_jumped(det: FlowDetection | None, prev_head: Cell | None, cfg: IQOSFlowConfig) -> bool:
+    """v18 (JUMP_V18): the detected head cell is 2+ cells (edge-wrap aware) from ``prev_head``."""
+    if not JUMP_V18 or prev_head is None or det is None or det.head is None:
+        return False
+    hc = (int(round(det.head.u)), int(round(det.head.v)))
+    dx, dy = abs(hc[0] - prev_head[0]), abs(hc[1] - prev_head[1])
+    if cfg.continuity_wrap and cfg.cols and cfg.rows:
+        dx, dy = min(dx, cfg.cols - dx), min(dy, cfg.rows - dy)
+    return dx + dy >= 2
 
 
 def labels_for(det: FlowDetection, cols: int, rows: int) -> np.ndarray:
@@ -1014,6 +1182,10 @@ class IQOSFlowTracker:
     ``"ok"``, ``"ok:recovered"`` or a failure code).  ``last_detection`` keeps
     the full ``FlowDetection`` (pixel positions, tween ``progress``) of the
     latest frame that got far enough to have one.
+
+    v18: ``expect_shrink_until`` (monotonic s) may be set by the caller when a scissors item was taken; the tracker
+    also sets it itself when the head reaches a cell where it saw a scissors item. ``cut_frames`` counts consecutive
+    frames on a board with an inferred side or a failed grid check (``cut_relocate_due``).
     """
 
     def __init__(self, config: IQOSFlowConfig | None = None) -> None:
@@ -1029,30 +1201,210 @@ class IQOSFlowTracker:
         self._pending_frame = 0
         self._food_hint: set[Cell] = set()
         self.last_detection: FlowDetection | None = None
+        # v18
+        self._fz_key: np.ndarray | None = None
+        self._fz_since = 0.0
+        self._fz_obs: Observation | None = None
+        self.frozen_frames = 0
+        self._drop_streak = 0
+        self._drop_guard: tuple[float, frozenset, frozenset] | None = None
+        self.expect_shrink_until = -1e9
+        self._shrink_seen: dict[Cell, float] = {}
+        self._kinds: dict[Cell, list] = {}
+        self.cut = ""
+        self.cut_frames = 0
+        self._cut_next = -1e9
+        self._cut_tries = 0
 
     @property
     def last_state(self) -> GameState | None:
         return self._last
 
+    # ------------------------------------------------------------------ v18 C1: frozen display
+    def _frozen(self, rgb: Any, ts: float) -> Observation | None:
+        """The previous result again, marked ``display_frozen``, when the image equals the previous frame's."""
+        try:
+            arr = np.asarray(rgb)
+            key = arr[::FROZEN_STRIDE, ::FROZEN_STRIDE]
+        except Exception:
+            return None
+        prev = self._fz_key
+        if prev is None or prev.shape != key.shape or prev.dtype != key.dtype or not np.array_equal(prev, key):
+            self._fz_key = np.array(key, copy=True)
+            self._fz_since = ts
+            return None
+        obs = self._fz_obs
+        if obs is None or obs.state is None:
+            return None         # nothing to repeat: recognise as before v18 (a pending jump is confirmed as in v17)
+        self.frozen_frames += 1
+        st = obs.state
+        # The frame counter does not advance (a repeated image is not a new frame: no jump budget, no pending
+        # confirmation), but the state stays current as it did when the same image was read again before v18.
+        st = replace(st, timestamp=ts, display_frozen=True, frozen_s=float(max(0.0, ts - self._fz_since)),
+                     jumped=False)
+        if self._last is not None:
+            self._last, self._last_ts = st, ts
+        return Observation(st, obs.reason, obs.labels)
+
     def observe(self, rgb: np.ndarray, timestamp: float | None = None) -> Observation:
-        self._frame += 1
         ts = time.monotonic() if timestamp is None else float(timestamp)
+        if FROZEN_V18:
+            fz = self._frozen(rgb, ts)
+            if fz is not None:
+                return fz
+        obs = self._observe(rgb, ts)
+        self._fz_obs = obs
+        return obs
+
+    # ------------------------------------------------------------------ v18 helpers
+    def _gap(self, a: Cell, b: Cell) -> int:
+        cfg = self.config
+        dx, dy = abs(a[0] - b[0]), abs(a[1] - b[1])
+        if cfg.continuity_wrap and cfg.cols and cfg.rows:
+            dx, dy = min(dx, cfg.cols - dx), min(dy, cfg.rows - dy)
+        return dx + dy
+
+    def _note_cut(self, det: FlowDetection | None) -> None:
+        if det is None:
+            return
+        self.cut = getattr(det, "cut", "") or ""
+        parts = [c for c in self.cut.split(",") if c and (CUT_PITCH_RELOCATE or c != "pitch")]
+        if parts:
+            self.cut_frames += 1
+        else:
+            self.cut_frames = 0
+            self._cut_tries = 0
+
+    def cut_relocate_due(self, now: float) -> bool:
+        """v18 (D1): True once per ``CUT_RELOCATE_FRAMES`` consecutive cut frames, with a growing back-off between
+        attempts (a re-locate that finds the same rectangle is not repeated every second)."""
+        if not GRID_CHECK_V18 or CUT_RELOCATE_FRAMES <= 0 or self.cut_frames < CUT_RELOCATE_FRAMES:
+            return False
+        if now < self._cut_next:
+            return False
+        self._cut_tries += 1
+        self._cut_next = now + min(30.0, 2.0 * 2 ** self._cut_tries)
+        self.cut_frames = 0
+        return True
+
+    def _note_items(self, det: FlowDetection, head: Cell | None, ts: float) -> FlowDetection:
+        """Scissors pickups (D2) and item kind hysteresis (D5)."""
+        items = tuple(det.items or ())
+        if DROP_GUARD_V18:
+            if head is not None and head in self._shrink_seen and ts - self._shrink_seen[head] <= SHRINK_PICKUP_S:
+                self.expect_shrink_until = max(self.expect_shrink_until, ts + SHRINK_PICKUP_S)
+                del self._shrink_seen[head]
+            for c, k in items:
+                if k == "shrink":
+                    self._shrink_seen[tuple(c)] = ts
+            if len(self._shrink_seen) > 8:
+                self._shrink_seen = {c: t for c, t in self._shrink_seen.items() if ts - t <= SHRINK_PICKUP_S}
+        if KIND_HYST_V18 and items:
+            mem = self._kinds
+            out = []
+            for c, k in items:
+                c = tuple(c)
+                m = mem.get(c)
+                if m is None:
+                    m = mem[c] = [k, k, 0]
+                elif k == m[0]:
+                    m[1], m[2] = k, 0
+                elif k == m[1]:
+                    m[2] += 1
+                    if m[2] >= KIND_HYST:
+                        m[0], m[2] = k, 0
+                else:
+                    m[1], m[2] = k, 1
+                    if KIND_HYST <= 1:
+                        m[0] = k
+                out.append((c, m[0]))
+            seen = {tuple(c) for c, _ in items}
+            for c in [c for c in mem if c not in seen]:
+                del mem[c]
+            det = replace(det, items=tuple(out))
+        elif KIND_HYST_V18:
+            self._kinds.clear()
+        return det
+
+    def _shrink_expected(self, ts: float) -> bool:
+        return ts <= self.expect_shrink_until
+
+    def _guard_food(self, food: frozenset, obstacles: frozenset, ts: float) -> tuple[frozenset, frozenset]:
+        """D2: for DROP_FOOD_S after a length drop, a ring within one cell of the dropped body is not food."""
+        g = self._drop_guard
+        if g is None:
+            return food, obstacles
+        until, near, old_food = g
+        if ts > until:
+            self._drop_guard = None
+            return food, obstacles
+        bad = frozenset(c for c in food if c in near and c not in old_food)
+        if not bad:
+            return food, obstacles
+        return food - bad, obstacles | bad
+
+    def _arm_drop_guard(self, old: GameState, ts: float) -> None:
+        if not DROP_GUARD_V18:
+            return
+        near = set(old.snake)
+        for x, y in old.snake:
+            near.update(((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)))
+        self._drop_guard = (ts + DROP_FOOD_S, frozenset(near), frozenset(old.food))
+
+    def _neck_food(self, det: FlowDetection) -> FlowDetection:
+        """D5: at length 2, a neck on the previous food cell across the head triangle is the food."""
+        if not (NECK_FOOD_V18 and len(det.snake) == 2 and det.snake[1] in self._food_hint
+                and det.head is not None and self._last is not None and len(self._last.snake) == 1):
+            return det
+        cfg = self.config
+        h, n = det.snake
+        body_dir = _DIR_BY_DELTA.get(_delta(n, h, cfg.cols, cfg.rows, cfg.wrap))
+        d = det.head_direction or self._last.direction
+        if d is None or d is body_dir:
+            return det          # the triangle agrees with the neck: a real length-2 snake
+        food = tuple(c for c in det.food if c != n) + (n,)
+        food_sprites = tuple(det.food_sprites) + tuple(det.snake_sprites[1:2])
+        progress = (det.head.u - h[0]) * d.delta[0] + (det.head.v - h[1]) * d.delta[1]
+        return replace(det, snake=(h,), snake_sprites=tuple(det.snake_sprites[:1]), food=food,
+                       food_sprites=food_sprites, obstacles=tuple(c for c in det.obstacles if c != n),
+                       direction=d, progress=float(progress), turn_seen=False)
+
+    def _one_shorter_ok(self, new: tuple, old: tuple, jump: int) -> bool:
+        """D4: a fresh read exactly one cell shorter that equals the previous snake advanced (or still) minus a tail
+        cell: the previous tail cell was a phantom."""
+        if not TAIL_TIP_V18 or len(new) != len(old) - 1 or len(new) < 2:
+            return False
+        if jump == 0:
+            return tuple(new) == tuple(old[:len(new)])
+        if jump == 1:
+            return tuple(new[1:]) == tuple(old[:len(new) - 1])
+        return False
+
+    # ------------------------------------------------------------------ observe
+    def _observe(self, rgb: np.ndarray, ts: float) -> Observation:
+        self._frame += 1
         cfg = self.config
         if self._last is not None and cfg.stale_after is not None and (
                 ts - self._last_ts > cfg.stale_after or ts < self._last_ts):
             self._last = None
             self._pending = None
+        prev_head = self._last.snake[0] if self._last is not None and self._last.snake else None
         try:
-            det = recognize(rgb, cfg, self._food_hint)
+            det = recognize(rgb, cfg, self._food_hint, prev_head=prev_head)
         except FlowError as exc:
             self.last_detection = exc.detection
-            rebuilt = self._continue(exc.detection, exc.reason, ts)
+            self._note_cut(exc.detection)
+            jumped = _head_jumped(exc.detection, prev_head, cfg)
+            rebuilt = self._continue(exc.detection, exc.reason, ts, jumped=jumped)
             if rebuilt is not None:
                 return rebuilt
             return Observation(None, exc.reason, None)
+        self._note_cut(det)
+        jumped = _head_jumped(det, prev_head, cfg)
+        det = self._neck_food(det)
+        det = self._note_items(det, det.snake[0] if det.snake else None, ts)
         self.last_detection = det
         assert cfg.cols is not None and cfg.rows is not None
-        labels = labels_for(det, cfg.cols, cfg.rows)
         conf = 1.0
         if det.head_direction is None:
             conf *= 0.8
@@ -1063,37 +1415,73 @@ class IQOSFlowTracker:
                 direction, conf = Direction.RIGHT, 0.5   # single head, orientation unclear
         else:
             direction = det.direction
-        state = GameState(width=cfg.cols, height=cfg.rows, snake=det.snake, food=frozenset(det.food),
-                          obstacles=frozenset(det.obstacles), direction=direction, wrap=cfg.wrap,
-                          confidence=conf, timestamp=ts)
+        food, obstacles = frozenset(det.food), frozenset(det.obstacles)
+        if DROP_GUARD_V18:
+            food, obstacles = self._guard_food(food, obstacles, ts)
+            if food != frozenset(det.food):
+                det = replace(det, food=tuple(c for c in det.food if c in food), obstacles=tuple(sorted(obstacles)))
+                self.last_detection = det
+        labels = labels_for(det, cfg.cols, cfg.rows)
+        state = GameState(width=cfg.cols, height=cfg.rows, snake=det.snake, food=food,
+                          obstacles=obstacles, direction=direction, wrap=cfg.wrap,
+                          confidence=conf, timestamp=ts,
+                          turn_seen=bool(getattr(det, "turn_seen", False)) and direction == det.direction,
+                          jumped=jumped)
         reason = "ok"
         if self._last is not None and cfg.max_head_step is not None:
+            last = self._last
             allowed = cfg.max_head_step * max(1, self._frame - self._last_frame)
-            jump = abs(state.snake[0][0] - self._last.snake[0][0]) + abs(state.snake[0][1] - self._last.snake[0][1])
-            shrunk = len(state.snake) < len(self._last.snake)
+            jump = abs(state.snake[0][0] - last.snake[0][0]) + abs(state.snake[0][1] - last.snake[0][1])
+            shrunk = len(state.snake) < len(last.snake)
+            if shrunk and jump <= 1 and self._one_shorter_ok(state.snake, last.snake, jump):
+                shrunk = False                      # v18 D4: the old tail cell was a phantom
             if jump > allowed or shrunk:
                 pend = self._pending
                 confirmed = pend is not None and self._frame - self._pending_frame <= 2 and (
                     abs(state.snake[0][0] - pend.snake[0][0]) + abs(state.snake[0][1] - pend.snake[0][1])
                     <= cfg.max_head_step * (self._frame - self._pending_frame)
                     and len(state.snake) >= len(pend.snake))
+                big_drop = (DROP_GUARD_V18 and len(last.snake) - len(state.snake) > 1
+                            and not self._shrink_expected(ts))
                 W, H = cfg.cols, cfg.rows
-                dxw = abs(state.snake[0][0] - self._last.snake[0][0])
-                dyw = abs(state.snake[0][1] - self._last.snake[0][1])
+                dxw = abs(state.snake[0][0] - last.snake[0][0])
+                dyw = abs(state.snake[0][1] - last.snake[0][1])
                 wrap_jump = min(dxw, W - dxw) + min(dyw, H - dyw)
                 across = cfg.continuity_wrap and jump > allowed and wrap_jump <= 2
                 if not confirmed and ((shrunk and jump <= allowed) or across):
-                    rebuilt = self._continue(det, "length_drop", ts)
+                    rebuilt = self._continue(det, "length_drop", ts, jumped=jumped)
                     if rebuilt is not None:
                         return rebuilt
+                if big_drop and (shrunk and jump <= allowed or across):
+                    # v18 D2: no scissors pickup: rebuild from the previous snake with a relaxed ring cover
+                    rebuilt = self._continue(det, "length_drop", ts, cover=DROP_COVER, jumped=jumped)
+                    if rebuilt is not None:
+                        return rebuilt
+                if confirmed and big_drop:
+                    self._drop_streak += 1
+                    if self._drop_streak + 1 < DROP_CONFIRM:
+                        confirmed = False
+                elif not confirmed:
+                    self._drop_streak = 0
                 if not confirmed:
                     self._pending, self._pending_frame = state, self._frame
                     return Observation(None, f"temporal_jump:{jump}" if jump > allowed else "length_drop",
                                        labels)
                 reason = "ok:recovered"
+            if DROP_GUARD_V18 and (len(state.snake) < len(last.snake) - 1
+                                   or (reason == "ok:recovered" and len(state.snake) < len(last.snake))):
+                self._arm_drop_guard(last, ts)
+                food, obstacles = self._guard_food(state.food, state.obstacles, ts)
+                if food != state.food:
+                    state = replace(state, food=food, obstacles=obstacles)
+                    det = replace(det, food=tuple(c for c in det.food if c in food),
+                                  obstacles=tuple(sorted(obstacles)))
+                    self.last_detection = det
+                    labels = labels_for(det, cfg.cols, cfg.rows)
+        self._drop_streak = 0
         self._last, self._last_frame, self._last_ts = state, self._frame, ts
         self._pending = None
-        self._food_hint = set(det.food)
+        self._food_hint = set(state.food)
         return Observation(state, reason, labels)
 
 
@@ -1101,7 +1489,8 @@ class IQOSFlowTracker:
     CONTINUITY_REASONS = ("length_drop", "snake_snap", "snake_ambiguous", "unexplained_sprite",
                           "orphan_body_ring", "food_conflict", "food_off_grid", "too_many_food")
 
-    def _continue(self, det: FlowDetection | None, reason: str, ts: float) -> Observation | None:
+    def _continue(self, det: FlowDetection | None, reason: str, ts: float, cover: float | None = None,
+                  jumped: bool = False) -> Observation | None:
         """Observation rebuilt from the previous state and this frame's head and rings, or None."""
         cfg = self.config
         last = self._last
@@ -1110,31 +1499,51 @@ class IQOSFlowTracker:
             return None
         if reason.startswith("unexplained_sprite") and det.cyan_excess > cfg.continuity_max_excess:
             return None
-        built = rebuild_snake(det, last, cfg)
+        built = rebuild_snake(det, last, cfg, cover=cover, after_jump=jumped)
         if built is None:
             return None
         snake, food, obstacles, direction, progress = built
+        turn_seen = False
+        if TURN_SEEN_V17 and len(snake) > 1 and direction is not None:
+            bd = _DIR_BY_DELTA.get(_delta(snake[1], snake[0], last.width, last.height, cfg.continuity_wrap))
+            turn_seen = bd is not None and bd != direction       # rebuild_snake turned it (turn_from_offset)
         if cfg.continuity_union:
             obstacles = sorted(set(obstacles) | (set(last.snake) - set(snake)))
             food = [c for c in food if c not in obstacles]
+        if DROP_GUARD_V18:
+            f2, o2 = self._guard_food(frozenset(food), frozenset(obstacles), ts)
+            food, obstacles = [c for c in food if c in f2], sorted(o2)
+        jumped = bool(JUMP_V18 and self._gap(snake[0], last.snake[0]) >= 2)
         state = GameState(width=last.width, height=last.height, snake=snake, food=frozenset(food),
                           obstacles=frozenset(obstacles), direction=direction, wrap=last.wrap,
-                          confidence=1.0, timestamp=ts)
+                          confidence=1.0, timestamp=ts, turn_seen=turn_seen, jumped=jumped)
         det2 = replace(det, snake=snake, food=tuple(food), obstacles=tuple(obstacles), direction=direction,
-                       head_direction=direction, progress=progress)
+                       head_direction=direction, progress=progress, turn_seen=turn_seen)
+        det2 = self._note_items(det2, snake[0], ts)
         self.last_detection = det2
         self._last, self._last_frame, self._last_ts = state, self._frame, ts
         self._pending = None
+        self._drop_streak = 0
         self._food_hint = set(food)
         self.continued = getattr(self, "continued", 0) + 1
         return Observation(state, "ok:continuity", labels_for(det2, last.width, last.height))
 
 
-def rebuild_snake(det: FlowDetection, last: GameState, cfg: IQOSFlowConfig):
+def rebuild_snake(det: FlowDetection, last: GameState, cfg: IQOSFlowConfig, cover: float | None = None,
+                  after_jump: bool = False):
     """Body continuity: the body follows the head's path, so the new snake is the head's new cell(s) plus the
     previous body (one segment longer when the head reached the previous food). Accepted only when the rings
-    seen in this frame cover the rebuilt body. Returns (snake, food, obstacles, direction, progress) or None."""
+    seen in this frame cover the rebuilt body. Returns (snake, food, obstacles, direction, progress) or None;
+    v17: ``direction`` is the new heading when the head sprite has left its cell's line (turn_from_offset).
+    v18: ``cover`` overrides ``cfg.continuity_cover`` (DROP_GUARD_V18); a 2-cell step goes through the middle cell
+    that carries a ring and ``after_jump`` takes the heading from the head triangle (JUMP_V18); a tail cell with no
+    ring is dropped (TAIL_TIP_V18)."""
     W, H = last.width, last.height
+    rings = det.rings
+
+    def ring_at(c, tol=cfg.continuity_ring_tol):
+        return any(abs(rg.u - c[0]) <= tol and abs(rg.v - c[1]) <= tol for rg in rings)
+
     hu, hv = det.head.u, det.head.v
     h = (int(round(hu)), int(round(hv)))
     if not (0 <= h[0] < W and 0 <= h[1] < H):
@@ -1161,7 +1570,10 @@ def rebuild_snake(det: FlowDetection, last: GameState, cfg: IQOSFlowConfig):
         mids = [m for m in (wrapc(c) for c in ((h0[0] + 1, h0[1]), (h0[0] - 1, h0[1]), (h0[0], h0[1] + 1),
                                                (h0[0], h0[1] - 1)))
                 if 0 <= m[0] < W and 0 <= m[1] < H and gap(m, h) == 1]
-        if straight in mids:
+        ringed = [m for m in mids if ring_at(m)] if JUMP_V18 else []
+        if len(ringed) == 1:
+            mid = ringed[0]     # v18: the neck ring shows which way the head went (161755)
+        elif straight in mids:
             mid = straight
         elif len(mids) == 1:
             mid = mids[0]
@@ -1175,17 +1587,12 @@ def rebuild_snake(det: FlowDetection, last: GameState, cfg: IQOSFlowConfig):
     body = tuple(new_cells) + old[:max(0, keep)] if new_cells else old
     if len(set(body)) != len(body):
         return None
-    rings = det.rings
-
-    def ring_at(c, tol=cfg.continuity_ring_tol):
-        return any(abs(rg.u - c[0]) <= tol and abs(rg.v - c[1]) <= tol for rg in rings)
-
     check = body[1:-1] if len(body) > 2 else body[1:]
     if new_cells and abs(h[0] - h0[0]) + abs(h[1] - h0[1]) != dist:
         check = check[1:]       # crossed an edge: the neck is drawn half off the board
     if check:
         covered = sum(1 for c in check if ring_at(c))
-        if covered < cfg.continuity_cover * len(check):
+        if covered < (cfg.continuity_cover if cover is None else cover) * len(check):
             return None
     # rings beyond the rebuilt tail that continue it: growth the previous frame missed
     used = set(body)
@@ -1202,6 +1609,11 @@ def rebuild_snake(det: FlowDetection, last: GameState, cfg: IQOSFlowConfig):
             break
         body.append(nxt[0])
         used.add(nxt[0])
+    if TAIL_TIP_V18:
+        # v18: the tail tip is not part of ``check``; a tail cell with no ring (the tail ring tweens up to half a
+        # cell toward body[-2]) is a phantom left from the previous frame
+        while len(body) > 2 and not ring_at(body[-1], TAIL_TIP_TOL) and ring_at(body[-2]):
+            used.discard(body.pop())
     food, stray = [], []
     for c, rg in lo_cells.items():
         if c in used or not (0 <= c[0] < W and 0 <= c[1] < H):
@@ -1239,6 +1651,23 @@ def rebuild_snake(det: FlowDetection, last: GameState, cfg: IQOSFlowConfig):
         direction = next((d for d in Direction if d.delta == (dx, dy)), last.direction)
     else:
         direction = last.direction
+    turn_seen = False
+    tri = None
+    if after_jump and JUMP_V18 and det.head.angle is not None and det.head.strength >= cfg.min_head_strength:
+        tri, err = cardinal_from_angle(det.head.angle)
+        if err > cfg.direction_angle_tol or (direction is not None and tri is direction.opposite):
+            tri = None
+    if tri is not None:
+        direction = tri
+    elif len(body) > 1 and direction is not None:
+        old_dir = None
+        if len(body) > 2:
+            ox, oy = body[1][0] - body[2][0], body[1][1] - body[2][1]
+            if cfg.continuity_wrap:
+                ox = ox - W if ox > 1 else (ox + W if ox < -1 else ox)
+                oy = oy - H if oy > 1 else (oy + H if oy < -1 else oy)
+            old_dir = _DIR_BY_DELTA.get((ox, oy))
+        direction, turn_seen = turn_from_offset(direction, hu, hv, h, old_dir)
     ddx, ddy = direction.delta if direction is not None else (0, 0)
     progress = (hu - h[0]) * ddx + (hv - h[1]) * ddy
     return tuple(body), food, obstacles, direction, float(progress)

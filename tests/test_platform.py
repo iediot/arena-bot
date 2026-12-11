@@ -52,6 +52,24 @@ class BackendSelectionTest(unittest.TestCase):
         with self.assertRaises(plat.NativeUnavailableError):
             plat.io_class("unsupported")()
 
+    def test_capture_deadline_only_wraps_the_macos_capture(self):
+        # The Snake capture deadline (a worker thread around io.capture) is for the Quartz capture only; the
+        # Windows and Linux backends keep capturing on the bot thread. app.py imports Qt, so read its source.
+        import ast
+        from arena_bot.platform.linux import X11DesktopIO
+        from arena_bot.platform.windows import WindowsDesktopIO
+        self.assertIs(native.DeadlineCapture, macos.DeadlineCapture)
+        src = (Path(__file__).resolve().parent.parent / "arena_bot" / "app.py").read_text(encoding="utf-8")
+        worker = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.ClassDef) and n.name == "DesktopWorker")
+        attrs = {t.id: n.value for n in worker.body if isinstance(n, ast.Assign) for t in n.targets
+                 if isinstance(t, ast.Name)}
+        backends = ast.literal_eval(attrs["CAPTURE_DEADLINE_BACKENDS"])
+        self.assertEqual(backends, ("macos",))
+        self.assertEqual(macos.DesktopIO.platform_name, "macos")
+        self.assertNotIn(WindowsDesktopIO.platform_name, backends)
+        self.assertNotIn(X11DesktopIO.platform_name, backends)
+        self.assertIn("getattr(io,'platform_name',None) in self.CAPTURE_DEADLINE_BACKENDS", src)
+
     def test_keep_awake_off_platform_is_a_no_op(self):
         from arena_bot.platform import linux, windows
         if sys.platform != "win32":

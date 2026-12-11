@@ -8,9 +8,9 @@ from pathlib import Path
 from .platform.paths import settings_dir
 
 APP_NAME = 'Arena Bot'
-APP_VERSION = '1.2.0'
+APP_VERSION = '1.3.0'
 MAZE_PLANNER_TAG = 'v16.12'
-SNAKE_PLANNER_TAG = 'v12'
+SNAKE_PLANNER_TAG = 'v18.1'
 GAME_LABELS = {'maze': 'Maze', 'flow': 'Snake'}
 SETTINGS_ENV = 'ARENA_BOT_SETTINGS'
 DEFAULT_GAME = 'maze'
@@ -60,3 +60,17 @@ def remember_game(game: str, path=None) -> bool:
     if game not in GAME_LABELS:
         return False
     return save_settings({'game': game}, path)
+
+
+# v15 Auto mode: the window plays whichever game is open (arena_bot.game_detect). On by default; choosing Maze or
+# Snake in the toggle turns it off and is remembered.
+AUTO_DEFAULT = True
+
+
+def remembered_auto(path=None) -> bool:
+    value = load_settings(path).get('auto', AUTO_DEFAULT)
+    return value if isinstance(value, bool) else AUTO_DEFAULT
+
+
+def remember_auto(on: bool, path=None) -> bool:
+    return save_settings({'auto': bool(on)}, path)

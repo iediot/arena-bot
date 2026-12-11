@@ -147,6 +147,7 @@ class ChainAdaptTests(unittest.TestCase):
 
     def test_chain_disabled_after_late_chains(self):
         tm = FlowTiming(use_store=False)
+        tm.CHAIN_ADAPT_V18 = False                  # the v4 rule (the v18 window rule: test_flow_v18)
         tm._pending_dir, tm._pending_time, tm._planned = Direction.UP, 1.0, (3, 3)
         tm._latency = 80.0
         self.assertTrue(tm.chain_ready(1.5))
@@ -263,6 +264,25 @@ class RouteBackTests(unittest.TestCase):
 
     def test_accepts_a_safe_food_plan(self):
         self.assertTrue(self.check("food"))
+
+
+
+# v14 changed the item policy (8 s lifetime, target tiers, triple must-take); these tests pin the earlier policy.
+_V14_ITEM_SWITCHES = ("LIFETIME_V14", "ITEM_TIERS", "TRIPLE_V14", "ITEMS_V14", "TARGET_KEEP")
+_v14_saved = {}
+
+
+def setUpModule():
+    from arena_bot import flow_items as _fi
+    for _n in _V14_ITEM_SWITCHES:
+        _v14_saved[_n] = getattr(_fi, _n)
+        setattr(_fi, _n, False)
+
+
+def tearDownModule():
+    from arena_bot import flow_items as _fi
+    for _n, _v in _v14_saved.items():
+        setattr(_fi, _n, _v)
 
 
 if __name__ == "__main__":

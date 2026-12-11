@@ -68,6 +68,7 @@ __all__ = [
     "find_start_button",
     "detect_game_button",
     "find_game_button",
+    "detect_arena_tab",
 ]
 
 LABEL = "incepe din nou"
@@ -94,6 +95,19 @@ SNAKE_ART = True
 # window) and not only inside the board crop. Maze and the default path are unchanged.
 SNAKE_RESULT_PHRASES = ("nu ai completat nivelul", "ai finalizat nivelul")
 SNAKE_RESULT_CONTEXT = True     # kill switch
+
+# v15: SNAKE_ART never passed on the live page. The gif panel sits under the card and the window cuts it off
+# (live screenshot 2026-12-10: 260 px of grey visible, 420 px required). The Arena page has a tab control above the
+# card, "IQOS Maze | IQOS Flow", and the selected tab sits on a light cyan pill (190, 239, 240) while the other
+# one is on the dark page (41, 44, 48). In Snake mode the selected "IQOS Flow" tab now confirms the Snake card
+# (and lets the label pass at the reader's 0.3 confidence step); a selected "IQOS Maze" tab rejects it. Without
+# readable tabs (scrolled away) the SNAKE_ART check still applies. Maze mode is unchanged.
+SNAKE_TAB = True                # kill switch
+SNAKE_TAB_MIN_CONFIDENCE = 0.3
+ARENA_TABS = {("iqos", "maze"): "maze", ("iqos", "flow"): "flow"}
+_TAB_MIN_CONFIDENCE = 0.3
+_TAB_LIGHT_LUMA = 150.0
+_TAB_DARK_LUMA = 110.0
 
 _LABEL_TOKENS = tuple(LABEL.split())
 _HEADING_TOKENS = tuple(CONTEXT_HEADING.split())
@@ -413,10 +427,68 @@ def _snake_art(img: np.ndarray, button: "RestartButton") -> bool:
     return False
 
 
+def _tab_game(text: str) -> str | None:
+    tokens = normalize_text(text).strip(" .:|").split()
+    if tokens and tokens[0][:1] in ("l", "|", "1") and tokens[0][1:] == "qos":
+        tokens[0] = "iqos"                       # "IQOS" read as "lQOS"
+    return ARENA_TABS.get(tuple(tokens))
+
+
+def _ring_luma(img: np.ndarray, rect: Rect) -> float | None:
+    """Median luma of a band around a text box (the box itself excluded): the tab's own background."""
+    H, W = img.shape[:2]
+    x, y, w, h = rect
+    mx, my = 0.6 * h, 0.45 * h
+    x0, y0 = max(0, int(x - mx)), max(0, int(y - my))
+    x1, y1 = min(W, int(np.ceil(x + w + mx))), min(H, int(np.ceil(y + h + my)))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    luma = _luma(img[y0:y1, x0:x1])
+    keep = np.ones(luma.shape, bool)
+    keep[max(0, int(y) - y0):max(0, int(np.ceil(y + h)) - y0), max(0, int(x) - x0):max(0, int(np.ceil(x + w)) - x0)] = False
+    return float(np.median(luma[keep])) if keep.any() else None
+
+
+def detect_arena_tab(rgb: Any, boxes: Sequence[TextBox]) -> str | None:
+    """``"maze"`` / ``"flow"``: the selected tab of the Arena page's "IQOS Maze | IQOS Flow" control, else ``None``.
+
+    Both tab labels must be read on one line, side by side; exactly one sits on a light background (the selected
+    pill) and the other on a dark one."""
+    img = _as_uint8_rgb(rgb)
+    tabs: dict[str, list[TextBox]] = {}
+    for b in boxes:
+        game = _tab_game(b.text)
+        if game is not None and b.confidence >= _TAB_MIN_CONFIDENCE and b.rect[3] >= _MIN_TEXT_H:
+            tabs.setdefault(game, []).append(b)
+    if len(tabs.get("maze", ())) != 1 or len(tabs.get("flow", ())) != 1:
+        return None
+    m, f = tabs["maze"][0].rect, tabs["flow"][0].rect
+    if not _same_line(m, f) or max(_gap(m, f), _gap(f, m)) < m[3]:
+        return None                                  # overlapping, or not side by side on one line
+    if max(_gap(m, f), _gap(f, m)) > 25 * max(m[3], f[3]):
+        return None
+    lm, lf = _ring_luma(img, m), _ring_luma(img, f)
+    if lm is None or lf is None:
+        return None
+    if lm >= _TAB_LIGHT_LUMA and lf < _TAB_DARK_LUMA:
+        return "maze"
+    if lf >= _TAB_LIGHT_LUMA and lm < _TAB_DARK_LUMA:
+        return "flow"
+    return None
+
+
 def _detect_start(img: np.ndarray, boxes, game: str | None, min_confidence: float) -> RestartDetection:
     spec = _start_spec(game)
-    det = _detect(img, boxes, spec, require_context=True, min_confidence=min_confidence)
-    if det.button is None or spec is _START_SPEC or not SNAKE_ART:
+    if spec is _START_SPEC:
+        return _detect(img, boxes, spec, require_context=True, min_confidence=min_confidence)
+    tab = detect_arena_tab(img, boxes) if SNAKE_TAB else None
+    conf = min(min_confidence, SNAKE_TAB_MIN_CONFIDENCE) if tab == "flow" else min_confidence
+    det = _detect(img, boxes, spec, require_context=True, min_confidence=conf)
+    if det.button is None:
+        return det
+    if tab == "maze":                                # the Maze game is selected: not the Snake start
+        return RestartDetection(None, "maze_tab", det.candidates, det.label_boxes)
+    if tab == "flow" or not SNAKE_ART:
         return det
     plain = _detect(img, boxes, _START_SPEC, require_context=True, min_confidence=min_confidence)
     if plain.button is not None or _snake_art(img, det.button):

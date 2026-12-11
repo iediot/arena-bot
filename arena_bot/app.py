@@ -494,6 +494,22 @@ class RegionPicker(QWidget):
             self.chosen.emit(None)
             self.close()
 
+def _capture_event(ev,**kw):
+    """v18a (C4): capture_timeout / capture_restart / capture_back into the recording. Never raises."""
+    try:
+        from . import decision_rec
+        rec=decision_rec.recorder()
+        if rec is not None and rec.t0 is not None:
+            rec.event(ev,**kw)
+    except Exception:
+        pass
+
+def _set_capture_frozen(ctrl,stuck_s):
+    """v18a (C4): tell the Snake controller(s) how long the capture has been stuck (0 = frames come)."""
+    for c in (ctrl,getattr(ctrl,'active',None),getattr(ctrl,'probe',None)):
+        if c is not None and getattr(c,'kind',None)=='flow':
+            c.capture_frozen_s=stuck_s
+
 class DesktopWorker(QThread):
     """Capture -> recognise -> plan -> key loop, independent of the bot's widgets.
 
@@ -508,11 +524,21 @@ class DesktopWorker(QThread):
     update_frame=Signal(object,object,str)
     update_overlay=Signal(object)     # Maze board overlay, emitted just before update_frame (display on)
     OVERLAY_HOLD_S=0.6                # keep the last route visible between decisions
+    CAPTURE_DEADLINE=True             # v18a (C4): Snake capture on a worker thread, waited for at most ...
+    CAPTURE_DEADLINE_S=0.25           # ... this long (live: one CGWindowListCreateImage call hung 30 s)
+    CAPTURE_DEADLINE_BACKENDS=('macos',)  # only the Quartz capture is wrapped; Windows/Linux capture directly
     TRANSIENT_POLL_S=0.5              # poll interval (<= 2 Hz) while paused on a transient screen error
     stopped=Signal(str)
-    def __init__(self,profile,kind,send_keys,display=True):
+    COUNTDOWN_S=3
+    def __init__(self,profile,kind,send_keys,display=True,auto=False,countdown_s=None):
         super().__init__()
         self.profile,self.kind,self.send_keys=profile,kind,send_keys
+        # v15 Auto mode: the worker plays ``kind``; when the other game is clearly open (game_detect.AutoGame, only
+        # while this game's recogniser has no board) it stops with ``switch_to`` set and the window restarts it
+        # with that game's preset.
+        self.auto=bool(auto)
+        self.switch_to=None
+        self.countdown_s=self.COUNTDOWN_S if countdown_s is None else int(countdown_s)
         self.cancel=threading.Event()
         self._display=threading.Event()
         if display:
@@ -609,7 +635,7 @@ class DesktopWorker(QThread):
             if self.profile.engine in ('iqos-flow','iqos-maze'):
                 from .restart import RestartAutomation
                 restart=RestartAutomation(enabled=self.send_keys,game=self.kind)
-            for n in range(3,0,-1):
+            for n in range(self.countdown_s,0,-1):
                 self.publish(None,None,f'Focus {TARGET_NAME} and the game canvas · {n}')
                 if self.cancel.wait(1):
                     return
@@ -648,6 +674,8 @@ class DesktopWorker(QThread):
             else:
                 ctrl=controller_factory()
             last_location=-1e9
+            capturer=None               # v18a (C4): DeadlineCapture (Snake only)
+            last_frame=None
             last_plan,last_plan_at=None,0.0
             focus_paused=False
             window_moving=False
@@ -668,6 +696,16 @@ class DesktopWorker(QThread):
                 from .flow_hud import FlowHudReader
                 flow_hud=FlowHudReader()
             round_message=''
+            auto_game=None
+            if continuous and self.auto and self.kind in ('maze','flow'):
+                from .game_detect import AutoGame,look_window
+                auto_game=AutoGame(self.kind)
+                def look_game():
+                    reader=restart.reader
+                    if reader is None:
+                        from .platform.ocr import default_text_reader
+                        reader=restart.reader=default_text_reader()
+                    return look_window(io,front_target_window(io),reader)
             # (monotonic time, direction) of the last SUCCESSFUL tap, for the Maze client
             # throttle. Kept across pauses/recovery: the client's own clock does not reset.
             last_tap=None
@@ -732,11 +770,38 @@ class DesktopWorker(QThread):
                                        self.locate_board(io,window=anchor))
                         if changed:
                             ctrl.invalidate_view('Board relocated')
+                    # v18 (D1): the board is recognised but a side was inferred / the grid check failed for
+                    # iqos_flow.CUT_RELOCATE_FRAMES frames in a row (a cut ROI): re-locate (with back-off)
+                    cut_trk=getattr(getattr(ctrl,'current',None),'tracker',None)
+                    if continuous and self.kind=='flow' and getattr(cut_trk,'cut_relocate_due',lambda now:False)(time.monotonic()):
+                        last_location=time.monotonic()
+                        anchor=windows.anchor if windows is not None else None
+                        found,changed=(self.locate_board(io) if anchor is None else
+                                       self.locate_board(io,window=anchor))
+                        if changed:
+                            ctrl.invalidate_view('Board relocated (cut board)')
                     # A stale region (display layout changed) raises InvalidROIError:
                     # the transient handler below pauses and relocates the board.
                     pacer.frame_start(time.monotonic())
-                    frame=(io.capture(tuple(self.profile.roi),native=True)
-                           if self.profile.engine.startswith('iqos-') else io.capture(tuple(self.profile.roi)))
+                    if (self.CAPTURE_DEADLINE and continuous and self.kind=='flow'
+                            and getattr(io,'platform_name',None) in self.CAPTURE_DEADLINE_BACKENDS):
+                        # v18a (C4): the capture runs on its own thread with a deadline; a missed frame is the last
+                        # frame again (a frozen frame: the controller dead-reckons and keeps steering)
+                        if capturer is None or capturer.io is not io:
+                            from .native import DeadlineCapture
+                            capturer=DeadlineCapture(io,deadline_s=self.CAPTURE_DEADLINE_S,on_event=_capture_event)
+                        frame=capturer.capture(tuple(self.profile.roi),native=True)
+                        _set_capture_frozen(ctrl,capturer.stuck_s if frame is None else 0.0)
+                        if frame is None:
+                            frame=last_frame
+                            if frame is None:
+                                self.cancel.wait(.02)
+                                continue
+                        else:
+                            last_frame=frame
+                    else:
+                        frame=(io.capture(tuple(self.profile.roi),native=True)
+                               if self.profile.engine.startswith('iqos-') else io.capture(tuple(self.profile.roi)))
                     transient_paused=None       # the screen is capturable again
                     result=ctrl.process(frame)
                     self.loops+=1
@@ -756,6 +821,13 @@ class DesktopWorker(QThread):
                             round_message=''
                         if round_update.clicked:
                             last_location=-1e9
+                    if (auto_game is not None and not restart.gate.visible
+                            and not (restart.gate.awaiting and time.monotonic()-restart.gate.last_click<10.)):
+                        other=auto_game.tick(time.monotonic(),ctrl.state is not None and not ctrl.recovering,look_game)
+                        if other is not None and other!=self.kind:
+                            self.switch_to=other
+                            reason=f"Detected {'Maze' if other=='maze' else 'Snake'} · switching"
+                            break
                     if continuous:
                         pacer.note(ctrl,result,round_update)
                     if continuous:
@@ -1107,7 +1179,7 @@ class MainWindow(QMainWindow):
                 if not self.profile.calibrated and not self.profile.engine.startswith('iqos-'):
                     raise ValueError('Select a screen region and use Capture & inspect before starting')
                 self.worker=DesktopWorker(self.profile,self.kind(),self.mode.currentIndex()==2,
-                                          display=self.display_enabled)
+                                          display=self.display_enabled,**self.worker_options())
                 # Threaded: update_frame is only a wake-up; the newest item is
                 # drained from the worker's mailbox (overlay included).
                 self.worker.update_frame.connect(self.worker_ping)
@@ -1119,6 +1191,9 @@ class MainWindow(QMainWindow):
                 self.worker.start()
         except Exception as exc:
             self.say(str(exc))
+    def worker_options(self):
+        """Extra DesktopWorker arguments (the simple window's Auto mode)."""
+        return {}
     def tick_local(self):
         try:
             frame=self.game.frame()
