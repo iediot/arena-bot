@@ -12,7 +12,7 @@ sys.dont_write_bytecode = True
 
 from arena_bot import flow_core  # noqa: E402
 from arena_bot.controller import Controller  # noqa: E402
-from arena_bot.flow_core import FlowCore  # noqa: E402
+from arena_bot.flow_core import CoreParams, FlowCore  # noqa: E402
 from arena_bot.flow_timing import FlowTiming  # noqa: E402
 from arena_bot.model import Direction as D, GameState, Plan  # noqa: E402
 from arena_bot.controller import Decision  # noqa: E402
@@ -192,7 +192,12 @@ class EarlyFatal(unittest.TestCase):
     OB = [(9, 9), (10, 9), (11, 9), (12, 9), (6, 11), (6, 12), (6, 13), (8, 4)]
 
     def _dec(self):
-        return FlowCore().decide(21, 14, self.BODY, "r", obstacles=self.OB, food=[(0, 5)])
+        # The second search around the early-fatal turn runs only while the decision is inside the planner's
+        # wall-clock safety net (rerun_budget_ms). This decision needs about 10 ms on a fast machine, so a slower
+        # CI runner hits the 12 ms net and keeps the first route. The test checks the search logic, not the
+        # runner's speed: no time limit here.
+        params = CoreParams(rerun_budget_ms=float("inf"), rebuild_max_ms=float("inf"))
+        return FlowCore(params).decide(21, 14, self.BODY, "r", obstacles=self.OB, food=[(0, 5)])
 
     def test_early_fatal_turn_avoided_when_an_alternative_exists(self):
         dec = self._dec()

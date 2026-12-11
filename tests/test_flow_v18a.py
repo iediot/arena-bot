@@ -324,6 +324,8 @@ class CaptureDeadline(unittest.TestCase):
     """C4 (live 20261210T163559977Z: io.capture hung 30 s at L5): a capture that hangs 5 s does not stop the taps."""
 
     def test_taps_go_on_while_the_capture_hangs(self):
+        # The loop is counted in passes, not in wall time: a fake clock moves 30 ms per pass, so the 0.4 s restart
+        # comes after the same number of passes on any runner. Only the 50 ms deadline wait is real time.
         import threading
         import time
         from arena_bot.native import DeadlineCapture
@@ -341,27 +343,35 @@ class CaptureDeadline(unittest.TestCase):
                 return ("frame", self.calls)
 
             def tap(self, d):
-                self.taps.append(time.monotonic())
+                self.taps.append(d)
 
+        clock = [0.0]
         io = FakeIO()
         events = []
-        cap = DeadlineCapture(io, deadline_s=0.05, restart_s=0.4, on_event=lambda ev, **kw: events.append(ev))
+        cap = DeadlineCapture(io, deadline_s=0.05, restart_s=0.4, on_event=lambda ev, **kw: events.append(ev),
+                              clock=lambda: clock[0])
+        self.addCleanup(cap.close)
+        self.addCleanup(io.release.set)
         last = None
-        frozen = 0
+        passes = frozen = frozen_taps = 0
         t0 = time.monotonic()
-        while time.monotonic() - t0 < 0.9:          # the bot loop: capture, decide, tap
+        while passes < 200 and not ("capture_back" in events and passes >= 20):   # the bot loop: capture, decide, tap
+            passes += 1
             f = cap.capture((0, 0, 10, 10), native=True)
-            if f is None:
+            stale = f is None
+            if stale:
                 frozen += 1
                 f = last
             last = f
             if f is not None:
                 io.tap("up")                        # a scheduled key (the controller's decision)
-            time.sleep(0.03)
-        io.release.set()
-        cap.close()
+                frozen_taps += stale
+            clock[0] += 0.03
+        took = time.monotonic() - t0
+        self.assertFalse(io.release.is_set())       # the third capture stayed hung the whole time
         self.assertGreater(frozen, 3)
-        self.assertGreater(len(io.taps), 15)        # ~ one per loop pass, also while stuck
+        self.assertGreater(frozen_taps, 3)          # keys went out while the capture hung ...
+        self.assertLess(took, 4.0)                  # ... without waiting for the 5 s call to come back
         self.assertIn("capture_timeout", events)
         self.assertIn("capture_restart", events)
         self.assertTrue(getattr(io, "prefer_display_capture", False))
