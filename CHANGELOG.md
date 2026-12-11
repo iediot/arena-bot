@@ -2,6 +2,96 @@
 
 All notable changes to Arena Bot. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.0]
+
+Snake planner v18.1, a much steadier Snake mode, plus Maze improvements for Windows and a new
+Auto mode. In live rounds on macOS, v18.1 reached level 5 in 5 of 7 rounds and played the level-5
+clock to the end in 2 of them. Its best round scored about 2.17 million points (1.2.0's best was
+about 290,000). One of the 7 rounds ended because the game site showed an error page, not because
+of the bot. The Snake changes have only been tested live on macOS so far.
+
+### Added
+
+- **Auto mode.** The game toggle is now **Auto | Maze | Snake**. Auto, the default, plays
+  whichever game is open and switches when you change games. It tells the games apart by the
+  page's "IQOS Maze | IQOS Flow" tabs, by text that only one game shows, or by the board, and it
+  only looks while no round is being played. After 4 switches in a minute it stops and asks you to
+  press Start. Choosing Maze or Snake turns Auto off. The choice is remembered.
+- **Whole-route planning for Snake.** A new decision core plans the whole route to the next target
+  and sticks to it instead of replanning on every frame. It knows where the body will be by the
+  time the head gets to each cell, and it prefers turns that stay safe even if the key lands one
+  cell early or late. It notices when the snake keeps circling near the food and breaks the loop.
+- **Display freezes.** Sometimes the browser stops redrawing the board for a moment while the game
+  keeps running. The bot now notices identical frames, keeps track of where the snake must be,
+  sends only the turns needed to avoid a wall or the body, and catches up as soon as a new frame
+  arrives, even when the snake has jumped several cells in the meantime.
+- **Capture hangs (macOS).** A screen capture call once hung for 30 seconds in a live round and
+  no key could be sent. In Snake mode the capture now runs on its own thread with a 0.25 s
+  deadline. A late frame counts as a frozen one, so steering continues, and a capture that stays
+  stuck is restarted with another macOS capture API. Windows and Linux capture as before.
+- **Board checks.** A Snake board that is partly cut off is located again. No keys are sent on a
+  board that is not the 21 x 14 game board, such as the intro preview or a dialog.
+
+### Changed
+
+- **Points first.** The triple (score x 3) gets a route that arrives in time, ahead of everything
+  else, then +50 and +10. The first three score items are kept of one kind to earn the game's
+  one-time x2 combo. The lightning bolt and the scissors come after the score items. When an item
+  is about to disappear and the bot is not taking it, the bot eats the next food just after the item
+  has gone, because the game only spawns a new item at a meal when no other item is on the board.
+  On level 5, food routes need a wider safety margin.
+- **Helmet.** The helmet is no longer a target: the bot runs over it when it is in the way and
+  still follows the wall wrap while it is active.
+- **Timing.** The bot learns the game's speed from every move. A sudden change in the measured
+  speed is only believed once several moves agree. Timing saved in earlier sessions is checked
+  against each level's normal speed when it is loaded, and no timing is saved while the lightning
+  is active. The input delay is learned from the first key of each turn only. Turns are aimed with
+  a fixed lead, and the first moves after a level starts are not used for learning. A turn is
+  recognised as soon as the head starts to turn, about 60 ms earlier than before.
+- **Turns at a wall.** When the cell ahead is a wall, a barrier or the body, the game waits a moment
+  for a turn key. The bot now plans with this in mind, sends that turn at once instead of waiting
+  for the previous key to show, and sends it again if the move is overdue.
+- **Snake start button.** The intro card is now confirmed by the selected "IQOS Flow" tab. In a
+  live window the Snake game art under the card was often cut off, so the old check failed.
+
+### Fixed
+
+- **The helmet stopped the bot.** While the helmet is active the board's border changes colour,
+  and the bot took that for a lost board and stopped steering. The border is now only checked
+  when the board is located.
+- **Tail and body errors.** Cells the tail has just left are no longer treated as body. A sudden
+  drop in the visible length is only believed once it lasts a few frames (or straight away after
+  the scissors); until then the missing part is rebuilt from earlier frames. A ring next to the
+  neck at the start of a level is read as food, not body.
+- **Keys that could kill.** The bot never sends the reverse of the current heading or of the
+  turn still in flight. When a chained turn would now hit a wall, it sends the straight key that
+  cancels it. No key goes out once the snake has stopped moving (death screen) or in the last
+  moments of a level.
+- **Waiting for a key to show.** The wait for a turn to appear on screen is shorter, and it
+  never runs while the snake is heading into a wall.
+- **Missed food.** When a turn lands one cell late and the snake passes the food, the route goes
+  back for it.
+
+### Maze on Windows
+
+Based on PR #1 by @Vladica777.
+
+- **Faster capture on Windows.** Maze frames are captured at 1.5 pixels per CSS pixel instead of 2.
+  `ARENA_NATIVE_DPR` still overrides it.
+- **Lives and score.** The HUD is read more reliably on every OS. Words are grouped into rows by
+  their height on screen, "o", "i" and "l" inside numbers are read as digits, the strip is a little
+  wider, and the lives pill is read a second time when the first read finds no lives.
+- **Small hidden patches (Windows).** The bot keeps playing when a small part of the board (12
+  cells or fewer) is covered, instead of skipping the frame.
+- **Direct hunt (Windows).** While the blue flames can be eaten, the bot takes the shortest safe
+  route to the nearest one. It never clears the level early (one dot always stays) and never
+  hunts while a diamond is on the board.
+- **Levels 4 and 5 (high input delay).** Extra safety margins apply when the measured key delay is
+  360 ms or more. Before a measurement exists, they are on for Windows.
+- On macOS, Maze play is unchanged: these options are off there. The profile keys
+  `maze_small_patch`, `maze_direct_hunt` and `maze_l45_safety` turn them on or off on any OS.
+- The decision recorder keeps the raw HUD text and counts why early turn keys were held back.
+
 ## [1.2.0]
 
 A much stronger Snake mode (snake planner v12): it now plays level after level, with barriers,

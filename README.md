@@ -21,15 +21,16 @@ search-based planners that decide each move in real time.
 
 ## Features
 
-- **Two modes, one app.** The Maze | Snake toggle switches between the maze game and the snake
-  game. The app remembers your last choice.
+- **Two games, one app.** The Auto | Maze | Snake toggle picks the game. **Auto** (the default)
+  plays whichever game is open and switches with it; Maze or Snake fixes the game. The app
+  remembers your choice.
 - **Maze planner.** It plans time-indexed safe paths around the moving hazards, picks up
   power-ups, and adapts to the board size and the measured input delay.
-- **Snake planner.** It follows a Hamiltonian cycle with safe shortcuts and routes to the food
-  along paths that keep a way back to its own tail. It learns the game's speed and the input delay
-  while it plays and times each turn to land on the planned cell. It plays level after level
-  (barriers from level 2 on), takes the useful bonus items and avoids the harmful ones, and stays
-  out of edge U-turns and dead ends. See [Snake mode](#snake-mode).
+- **Snake planner.** It plans whole routes to the food and the bonus items that keep a way back to
+  its own tail, and prefers turns that stay safe even when a key lands a cell early or late. It
+  learns the game's speed and the input delay while it plays and times each turn to land on the
+  planned cell. It plays level after level (barriers from level 2 on), goes for the score items
+  first, and keeps steering through short display freezes. See [Snake mode](#snake-mode).
 - **Works in Chrome or the installed IQOS CLUB web app.** Chrome tabs and Chrome's installed web
   app (PWA) windows are both recognised as the game window. On Windows, Edge works too; on
   Linux, Chromium and Edge.
@@ -50,8 +51,9 @@ search-based planners that decide each move in real time.
 ## Snake mode
 
 The snake game runs on a 21 x 14 board. Each level lasts until its timer runs out; if the snake is
-still alive, the game moves on to the next level by itself, a little faster each time. Live rounds
-on macOS have reached level 5 and about 290,000 points.
+still alive, the game moves on to the next level by itself, a little faster each time. In live
+rounds on macOS with snake planner v18.1, 5 of 7 rounds reached level 5, 2 played level 5 to the
+end, and the best scored about 2.17 million points.
 
 **Board.** The bot recognises the head, the body rings, the food, the bonus items and, from level 2
 on, the barriers: dark grey bars of 3-4 cells that kill like a wall. When parts of the snake are
@@ -62,22 +64,29 @@ the previous frames instead of giving up on the board.
 
 | Item | Looks like | Effect | What the bot does |
 |---|---|---|---|
-| +10, +50 | purple / orange hexagon | 10 or 50 points | takes it when worth the detour |
-| Triple | red hexagon, "3x" | multiplies the score by 3 | always takes it when it can get there in time |
-| Helmet | teal helmet | walls wrap for a few seconds | takes it; follows the wrap from the board's border colour |
-| Scissors | teal scissors | halves the length | takes it when worth the detour (more so on a crowded board) |
-| Lightning bolt | orange bolt | faster snake | avoids it |
+| Triple | red hexagon, "3x" | multiplies the score by 3 | goes for it first, on a route that arrives in time |
+| +50, +10 | orange / purple hexagon | 50 or 10 points | takes it next; keeps the first three score items of one kind for the game's one-time x2 combo |
+| Scissors | teal scissors | halves the length | takes it after the score items |
+| Lightning bolt | orange bolt | faster snake | takes it after the score items on levels 1-2; avoids it later |
+| Helmet | teal helmet | walls wrap for a few seconds | does not go for it (runs over it when in the way); follows the wrap from the board's border colour |
 | Snowflake | orange-red snowflake | the snake stops for a moment | avoids it; resumes steering as soon as the snake moves |
 
-A detour to an item is taken only if the snake, grown by everything it eats on the way, can still
-get back to the food safely.
+A route to an item is taken only if the snake, grown by everything it eats on the way, can still
+get back to its tail safely. The game spawns a new item only at a meal and only when no other item
+is on the board, so when an item the bot is not taking is about to disappear, it eats the next food
+just after the item has gone.
 
-**How it plays.** It plans a path to the food (or an item) and accepts it only if the snake can
-still reach its own tail afterwards; otherwise it follows its tail. The cell the tail is leaving
-counts as body, as it does in the game. It avoids one-wide U-turns at the edge and turns beside a
-dead end, where a second key would be needed on the very next tick. Each key is held for 70 ms and
-sent at the moment that makes the turn land on the planned cell; the game's tick and the input
-delay are learned while it plays and kept per level in `flow_timing.json`. It keeps its own count
+**How it plays.** It plans the whole route to the next target and keeps it, accounting for where
+the body will be by the time the head gets to each cell, and accepts it only if the snake can still
+reach its own tail afterwards; otherwise it follows its tail. The cell the tail is leaving counts as
+body, as it does in the game. It prefers turns that stay safe if the key lands one cell early or
+late, and it avoids one-wide U-turns at the edge and turns beside a dead end. When the cell ahead
+is a wall, a barrier or the body, the game waits a moment for a turn key, and the bot sends that
+turn at once. Each key is held for 70 ms and sent at the moment that makes the turn land on the
+planned cell; the game's tick and the input delay are learned while it plays and kept per level in
+`flow_timing.json`. When the browser stops redrawing the board for a moment, the bot keeps track of
+where the snake must be and sends only the turns needed to stay alive until frames come again (on
+macOS a hanging screen capture is also cut off after 0.25 s). It keeps its own count
 of the snake's length, so a tail hidden for a moment is still planned around. It presses "Începe
 acum" on the Snake intro card (only when the Snake game art is next to it) and "Începe din nou" on
 the result card after a lost round, searching for both the way it does in Maze mode, and it ignores
@@ -222,7 +231,7 @@ you play.
 ## Usage
 
 1. Open the game in Chrome (or the installed web app) and keep the board fully visible.
-2. Open Arena Bot and choose **Maze** or **Snake**.
+2. Open Arena Bot and choose **Auto** (plays whichever game is open), **Maze** or **Snake**.
 3. Click **Start**. The title bar shows the state: *Running*, *Paused: reason* or
    *Stopped: reason*.
 4. Click **Stop** at any time. Moving the game window or switching apps also pauses the bot.
@@ -231,7 +240,7 @@ Files the app writes, all outside the app folder:
 
 | What | macOS | Windows | Linux |
 |---|---|---|---|
-| settings (last selected mode; `flow_timing.json`: learned Snake timing) | `~/Library/Application Support/ArenaBot/settings.json` | `%APPDATA%\ArenaBot\settings.json` | `~/.config/arena-bot/settings.json` |
+| settings (last selected game and Auto mode; `flow_timing.json`: learned Snake timing) | `~/Library/Application Support/ArenaBot/settings.json` | `%APPDATA%\ArenaBot\settings.json` | `~/.config/arena-bot/settings.json` |
 | log directory | `~/Library/Logs/ArenaBot/` | `%LOCALAPPDATA%\ArenaBot\Logs\` | `~/.local/state/arena-bot/` |
 
 The log directory holds the decision recorder (`rec/`, `ARENA_REC=0` disables it), `app.log`
