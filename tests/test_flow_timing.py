@@ -268,5 +268,15 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(other.tick_ms, 190.0)
 
 
+def setUpModule():
+    from tests.flow_test_clock import pin_fast_clock
+    pin_fast_clock()                    # the search's wall-clock safety nets must not depend on the runner's speed
+
+
+def tearDownModule():
+    from tests.flow_test_clock import unpin_fast_clock
+    unpin_fast_clock()
+
+
 if __name__ == "__main__":
     unittest.main()

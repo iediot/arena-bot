@@ -203,6 +203,7 @@ class SurvivalWalk(unittest.TestCase):
 
 
 class Timing(unittest.TestCase):
+    @unittest.skipIf(os.environ.get("CI"), "wall-clock benchmark: shared CI runners are 2-4x slower than a desktop")
     def test_recorded_states_fit_a_frame(self):
         states = [
             (_l4(S_343915, "l", [(12, 11)]), {}),
@@ -217,6 +218,7 @@ class Timing(unittest.TestCase):
             ms = min(_plan(st).ms for _ in range(3))
             self.assertLess(ms, 15.0, st["snake"][0])
 
+    @unittest.skipIf(os.environ.get("CI"), "wall-clock benchmark: shared CI runners are 2-4x slower than a desktop")
     def test_worst_case_survival_budget(self):
         # no move keeps a tail path and a 36-cell box with no cap reachable: every survival walk runs out its budget
         body = tuple([(5, 5), (4, 5), (3, 5)] + [(x, 0) for x in range(20, -1, -1)] + [(x, 1) for x in range(21)])

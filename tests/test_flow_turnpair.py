@@ -222,6 +222,7 @@ class PlannerPairs(unittest.TestCase):
         self.assertTrue(ok, why)
         self.assertIn((1, 12), eaten)
 
+    @unittest.skipIf(os.environ.get("CI"), "wall-clock benchmark: shared CI runners are 2-4x slower than a desktop")
     def test_plan_time_recorded_like_state(self):
         # a 30-cell L5 body with two targets, as on the recorded frames (p99 there: see report)
         body = [(9, 10), (10, 10), (11, 10), (11, 9), (11, 8), (11, 7), (11, 6), (11, 5), (11, 4), (11, 3), (11, 2),

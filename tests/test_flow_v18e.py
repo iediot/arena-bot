@@ -341,6 +341,8 @@ _v18h_saved = {}
 
 
 def setUpModule():
+    from tests.flow_test_clock import pin_fast_clock
+    pin_fast_clock()                    # the search's wall-clock safety nets must not depend on the runner's speed
     from arena_bot import flow_core as _fc
     for _n, _v in _V18H_PINS.items():
         _v18h_saved[_n] = getattr(_fc, _n)
@@ -348,6 +350,8 @@ def setUpModule():
 
 
 def tearDownModule():
+    from tests.flow_test_clock import unpin_fast_clock
+    unpin_fast_clock()
     from arena_bot import flow_core as _fc
     for _n, _v in _v18h_saved.items():
         setattr(_fc, _n, _v)
