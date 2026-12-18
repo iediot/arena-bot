@@ -2,6 +2,51 @@
 
 All notable changes to Arena Bot. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.4.0]
+
+Snake planner v19.12, a new Script mode for Snake on macOS, a restart gate, and Maze fixes. In 70
+live rounds on macOS with v19.8, 56% of rounds finished level 5; finished rounds averaged about 16
+million points and the best scored about 38 million (1.3.0's best was about 2.17 million). The
+Snake changes have only been tested live on macOS.
+
+### Added
+
+- **Script mode (macOS, Snake).** A **Vision | Script** toggle sits next to Auto | Maze | Snake.
+  Script reads the game's own WebSocket messages through a small read-only Chrome extension that
+  ships inside the app (and in the disk image's `Chrome Extension` folder) and forwards them to the
+  app on `127.0.0.1`. Keys stay ordinary arrow key presses and the round restart stays an on-screen
+  click, so the game window must be in front. Load the extension once with **Load unpacked**, press
+  Start, then reload the game page. On Windows and Linux the toggle is hidden and the app uses
+  Vision. Setup and troubleshooting: `arena_bot/direct/README.md`.
+- **Restart gate (Snake, both modes).** At the first triple pickup the bot checks the score just
+  before it (doubled while the x50 combo can still fire). Below `snake_restart_threshold` in
+  `settings.json` (default 300) it ends the round on purpose and a new one starts. `0` keeps every
+  round. A round the bot joined part-way is always kept.
+- **Automatic restart in Script mode.** When a round ends, the app finds "Începe din nou" on screen
+  and clicks it once. If no round starts within 45 s, it asks you to press it.
+- **Error pages (Snake).** When the game site replaces the page with its error page, the bot stops
+  instead of waiting on it.
+
+### Changed
+
+- **Snake planner rewritten (v19).** It now takes the shortest route through every item on the
+  board and then the food, and only detours when the snake could not get back to its own tail.
+  The helmet and the lightning bolt are taken on every level; an uncollected lightning bolt blocks
+  new items. One-cell U-turns are sent as a pair of keys.
+- **End of level and end of round.** No meals near the end of levels 1-4, where a new item would be
+  wiped by the level end and still count against the round's limits. After the round's tenth triple
+  the bot plays for safety until level 5 ends, because a round only counts when all five levels are
+  finished. The first three score items are kept of one kind to earn the x2 combo, and pickups are no
+  longer counted twice when the score is read before the board shows them.
+- **Display freezes.** After a freeze the bot resynchronises its timing, can make one escape turn
+  during the freeze, and handles keys sent during it more carefully.
+- **macOS speed.** Snake runs cache the permission checks for a second, reuse the window check made
+  right before a key, and run the capture and worker threads at interactive priority.
+- **Maze (v16.12+).** A board read as a slightly too wide lattice is snapped to the known board
+  size instead of being rejected as clipped. The edge-banner reading is off again (it saw phantom
+  dots in the top row and could clear a level early). A blinking item no longer turns its cell into
+  a wall for a frame. The Windows changes from 1.3.0 stay as they were.
+
 ## [1.3.0]
 
 Snake planner v18.1, a much steadier Snake mode, plus Maze improvements for Windows and a new

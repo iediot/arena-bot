@@ -39,6 +39,7 @@ class GraceExit(unittest.TestCase):
 
     def setUp(self):
         switch(self, flow_core, "GRACE_EXIT_V18F", True)     # ships off; tested on
+        switch(self, flow_core, "BODY_EXIT_V18C", False)     # v18.2's narrower body exit (test_flow_v18c)
 
     CELLS = [(1, 3), (0, 3), (0, 4), (0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (4, 4), (4, 3), (4, 2), (4, 1)]
 
@@ -77,7 +78,7 @@ class _Stub(FlowCore):
         self._scale = scale
         return None
 
-    def _paths_to(self, w, sr, target):
+    def _paths_to(self, w, sr, target, kind=None):
         out = []
         for cost, dirs in (self.cost_paths if self._scale == 1.0 else self.moves_paths):
             c, cells = self._b0, []
@@ -178,6 +179,7 @@ class ItemDeadline(unittest.TestCase):
 
     def setUp(self):
         switch(self, flow_core, "ITEM_DEADLINE_V18F", True)     # ships off; tested on
+        switch(self, flow_core, "COMBO_X50_V18G", False)        # v18.5: the round's first extra10 would be left
 
     def _dec(self):
         core = FlowCore()
@@ -218,6 +220,13 @@ class LateProbability(unittest.TestCase):
 
 class ScorePolicy(unittest.TestCase):
     """F1-F3: no score floor; the scissors (any length) are targets. v18.1: the helmet is neutral again."""
+
+    def setUp(self):
+        # v18.2: helmet target and the spawn-unblock robustness rule are tested in test_flow_v18c
+        switch(self, flow_core, "HELMET_TARGET_V18C", False)
+        switch(self, flow_items, "HELMET_TARGET_V18C", False)
+        switch(self, flow_core, "SPAWN_UNBLOCK_V18C", False)
+        switch(self, flow_core, "COMBO_X50_V18G", False)        # v18.5: the round's first extra10 would be left
 
     def _targets(self, items, score=100000, length=3):
         core = FlowCore()
@@ -261,6 +270,9 @@ class ScorePolicy(unittest.TestCase):
 class Combo(unittest.TestCase):
     """F5: while the first score items are all one kind, an other-kind item worth < 0.7 x score is left (it would end
     the one-time x2 combo); the third same-kind item ranks right after the triple."""
+
+    def setUp(self):
+        switch(self, flow_core, "COMBO_ROUND_V18C", False)   # the v18.1 per-core list (v18.2: test_flow_v18c)
 
     def _targets(self, kinds, items, score):
         core = FlowCore()
@@ -339,6 +351,7 @@ class Triples(unittest.TestCase):
     def test_tracker_needs_the_head_on_the_cell(self):
         self.assertEqual(self._tracker(), ([], ["triple"]))
         switch(self, flow_items, "TRIPLE_TAKEN_V18F", False)
+        switch(self, flow_items, "PICK_CONFIRM_V18D", False)    # v18.3: the one-frame pickup (test_flow_v18d_int)
         self.assertEqual(self._tracker(), (["triple"], []))
 
 
@@ -377,6 +390,26 @@ class Level5(unittest.TestCase):
         core = FlowCore()
         core._level = 5
         self.assertEqual(core._min_level("food", 1, frozenset()), 1)
+
+
+# v18.6 (flow_core SHORT_ROUTE_V18H / SHORT_ORDER_V18H, tests/test_flow_v18h.py): the route tests of this module check
+# the v18.5 route rules (cost search, survival floors, exit pick, pair order, food bank), so those switches are off here.
+_V18H_PINS = {"SHORT_ROUTE_V18H": False, "SHORT_ORDER_V18H": False, "COMBO_V18F": True,
+              "MEAL_TIMING_V18F": True}
+_v18h_saved = {}
+
+
+def setUpModule():
+    from arena_bot import flow_core as _fc
+    for _n, _v in _V18H_PINS.items():
+        _v18h_saved[_n] = getattr(_fc, _n)
+        setattr(_fc, _n, _v)
+
+
+def tearDownModule():
+    from arena_bot import flow_core as _fc
+    for _n, _v in _v18h_saved.items():
+        setattr(_fc, _n, _v)
 
 
 if __name__ == "__main__":

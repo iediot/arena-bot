@@ -34,13 +34,19 @@ class LoopPacer:
     restart click or focus pause resets it (full rate from the next loop)."""
     LOOP_PACE=True                  # kill switch: False -> v16.5 fixed idle (loop_idle_s)
     LOOP_TARGET_S=0.055
+    # v18d perf (§5.5): Snake runs pace to 30 ms once vision is ~3x cheaper (iqos_flow
+    # HALF_RES_V18D / LOCKED_ROI_V18D): frame staleness 29.5 -> ~15 ms on average, send quantisation +-29 -> +-15 ms.
+    # Maze (and LoopPacer() without a kind) keeps LOOP_TARGET_S. False: Snake at LOOP_TARGET_S again (v18c).
+    FAST_FLOW_LOOP_V18D=True
+    FLOW_LOOP_TARGET_S=0.030
     RECOVERY_THROTTLE=True          # kill switch
     RECOVERY_SLOW_AFTER_S=12.0
     RECOVERY_PERIOD_S=0.10
     LOCATE_S=1.5
     RECOVERY_LOCATE_S=4.0
 
-    def __init__(self):
+    def __init__(self,kind=None):
+        self.kind=kind
         self.started=None           # monotonic time of this loop's capture
         self.lost_since=None        # start of the current no-board recovery stretch
         self.slow_loops=0
@@ -66,6 +72,12 @@ class LoopPacer:
         now=time.monotonic() if now is None else now
         return now-self.lost_since>=self.RECOVERY_SLOW_AFTER_S
 
+    def target_s(self):
+        """Normal-speed loop period: FLOW_LOOP_TARGET_S on Snake runs (FAST_FLOW_LOOP_V18D), else LOOP_TARGET_S."""
+        if self.FAST_FLOW_LOOP_V18D and self.kind=='flow':
+            return self.FLOW_LOOP_TARGET_S
+        return self.LOOP_TARGET_S
+
     def locate_interval(self,now=None):
         return self.RECOVERY_LOCATE_S if self.slow(now) else self.LOCATE_S
 
@@ -80,7 +92,7 @@ class LoopPacer:
         elif base<LOOP_IDLE_S:      # speed effect: as fast as v16.5
             return base
         else:
-            target=self.LOOP_TARGET_S
+            target=self.target_s()
         if self.started is None:
             return max(base,target)
         return max(LOOP_IDLE_FAST_S,target-(now-self.started))

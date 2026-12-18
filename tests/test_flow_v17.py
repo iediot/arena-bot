@@ -4,6 +4,9 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from v18_pin import v18_strategy  # noqa: E402  (v19)
 from dataclasses import replace
 from types import SimpleNamespace as NS
 
@@ -94,6 +97,7 @@ class CoreInController(unittest.TestCase):
         self.assertIn("not eaten yet", why)
 
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class EarlyGuard(unittest.TestCase):
     """Closed-loop replay of live 112034 (311-341 s): a fresh controller (no tick phase) sent the core's "down" from
     (4,8) heading right; the key landed on the current cell, into the body at (4,9). While the phase is not known a
@@ -211,6 +215,7 @@ class LiveStates(unittest.TestCase):
         self.assertLessEqual(step + 1, limit)
 
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class ClosedLoop(unittest.TestCase):
     def mk(self, tracker):
         c = Controller(None, kind="flow", tracker=tracker, input_delay_ms=0)

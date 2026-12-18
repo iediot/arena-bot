@@ -346,7 +346,9 @@ class ContinuousController:
             result=self.probe.process(frame,now=now)
         if result.stop or result.plan is None:
             self.reason=result.reason
-            self.valid_frames=0
+            if not (not result.stop and getattr(self.probe,'kind','flow')=='flow'
+                    and getattr(self.probe,'FLOW_ADOPT_V197',False)):
+                self.valid_frames=0
             return self._waiting()
         self.active=self.probe
         self.probe=None

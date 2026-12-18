@@ -5,7 +5,8 @@
 #
 # Produces in dist/release/:
 #   Arena-Bot-<version>-macOS.zip     ditto -c -k --keepParent (keeps signature and symlinks)
-#   Arena-Bot-<version>-macOS.dmg     compressed disk image with an /Applications shortcut
+#   Arena-Bot-<version>-macOS.dmg     compressed disk image with an /Applications shortcut and the
+#                                     Script mode Chrome extension folder
 #   SHA256SUMS.txt
 set -euo pipefail
 ROOT="${0:A:h:h}"
@@ -25,6 +26,8 @@ echo "==> $NAME.dmg"
 STAGE="$(mktemp -d)"
 ditto "$APP" "$STAGE/Arena Bot.app"
 ln -s /Applications "$STAGE/Applications"
+EXT="$APP/Contents/Resources/app/arena_bot/direct/extension"     # Script mode's Chrome extension (load unpacked)
+[[ -d "$EXT" ]] && ditto "$EXT" "$STAGE/Chrome Extension"
 nice -n 20 hdiutil create -quiet -volname "Arena Bot $VERSION" -srcfolder "$STAGE" -fs HFS+ \
   -format UDZO -imagekey zlib-level=9 -ov "$OUT/$NAME.dmg"
 rm -rf "$STAGE"

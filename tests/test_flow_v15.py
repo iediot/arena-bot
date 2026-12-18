@@ -239,12 +239,22 @@ class ItemsV15Tests(unittest.TestCase):
         self.assertEqual(self.pick({(8, 6): "extra50"}, score=60000)[1], "extra50")
 
     def test_lightning_levels(self):
+        old_follow = FI.SPEED_FOLLOW_CORE_V18C      # v18.2 integration: the v18.1 tick rule (the core's flag: test_flow_v18c_int)
+        FI.SPEED_FOLLOW_CORE_V18C = False
+        self.addCleanup(setattr, FI, "SPEED_FOLLOW_CORE_V18C", old_follow)
         self.assertIsNone(self.pick({(8, 6): "speed"}, tick=0.15))           # off by default (simulation)
         self.assertEqual(self.pick({(8, 6): "speed"}, tick=0.18)[1], "speed")
         FI.SPEED_ALL_LEVELS_V15 = True
         self.assertEqual(self.pick({(8, 6): "speed"}, tick=0.15)[1], "speed")
 
     def test_measured_lightning(self):
+        # v19.1: the revert at 4.75 s after the confirmed pickup (196 live lightnings: median end 4.96 s, minus one
+        # key lead); 5.5 s before. v19.6 moved it to 5.05 s (FI.SPEED_END_V196, tests/test_flow_v196): pinned off here
+        FI.SPEED_END_V196 = False
+        self.addCleanup(setattr, FI, "SPEED_END_V196", True)
+        self.assertEqual(FI.speed_effect(), (1.43, 4.75))
+        FI.SPEED_END_V191 = False
+        self.addCleanup(setattr, FI, "SPEED_END_V191", True)
         self.assertEqual(FI.speed_effect(), (1.43, 5.5))
         FI.SPEED_V15 = False
         self.assertEqual(FI.speed_effect(), (1.5, 5.0))

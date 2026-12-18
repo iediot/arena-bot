@@ -84,7 +84,50 @@ __all__ = [
     "is_chrome_app_shim",
     "quartz_target_window",
     "reduce_motion",
+    "set_thread_qos_interactive",
 ]
+
+# Faster per-call OS checks for Snake runs. Each switch defaults on. The permission and focus fast paths apply only
+# to a DesktopIO whose ``fast_checks`` is True (the app sets it for Snake runs; Maze keeps its per-call checks).
+# Permission cache: the preflights cost a round trip on every call (CGPreflightScreenCaptureAccess ~3 ms per frame in
+# capture, CGPreflightPostEventAccess ~2.6 ms per key in tap). A granted answer is reused for TCC_RECHECK_S; a
+# denied / unknown answer is never cached (the NativePermissionError path runs as before), and a failed capture or
+# key post drops the cached grant so the next call asks again. False: ask on every call.
+TCC_CACHE = True
+TCC_RECHECK_S = 1.0
+# Focus reuse: one focus/window check per key. ``tap`` accepts the front PID that a strict check verified at most
+# FRONT_REUSE_S earlier (the same loop iteration: the app's window check right before the key, via
+# ``note_front_verified``, or a _frontmost_pid call) instead of copying the window list a third time. False: tap
+# always runs _frontmost_pid.
+FRONT_REUSE = True
+FRONT_REUSE_S = 0.005
+# Thread QoS: the capture worker thread runs at QOS_CLASS_USER_INTERACTIVE (see ``set_thread_qos_interactive``; the
+# app does the same for its worker thread on Snake runs). False: default QoS.
+THREAD_QOS = True
+QOS_CLASS_USER_INTERACTIVE = 0x21
+
+_qos_fn: Any = None
+
+
+def set_thread_qos_interactive() -> bool:
+    """``pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)`` for the CALLING thread only.
+    Returns True when the call succeeded; a no-op returning False off macOS, without libpthread's symbol, with
+    THREAD_QOS off, or on any failure. Never raises."""
+    global _qos_fn
+    if not THREAD_QOS or sys.platform != "darwin":
+        return False
+    try:
+        if _qos_fn is None:
+            import ctypes
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            fn = lib.pthread_set_qos_class_self_np
+            fn.argtypes = (ctypes.c_uint, ctypes.c_int)
+            fn.restype = ctypes.c_int
+            _qos_fn = fn
+        return int(_qos_fn(QOS_CLASS_USER_INTERACTIVE, 0)) == 0
+    except Exception:
+        _qos_fn = False if _qos_fn is None else _qos_fn
+        return False
 
 # macOS virtual key codes (HIToolbox/Events.h).
 ARROW_KEYCODES: dict[Direction, int] = {
@@ -353,6 +396,12 @@ class DesktopIO:
         self._accept_by_pid: dict[int, bool] = {}
         self.accept_app_shims = bool(accept_app_shims)
         self.last_front: dict[str, Any] = {}     # diagnostics of the last frontmost decision (recorder)
+        # per-call OS check fast paths, only when ``fast_checks`` (the app: Snake runs)
+        self.fast_checks = False
+        self._tcc_ok: dict[str, float] = {}       # preflight name -> monotonic time of the last granted answer
+        self._front_ok: tuple[float, int] | None = None   # (monotonic time, PID) of the last passed strict check
+        self.tcc_cached = 0                       # calls answered from the cache (diagnostic)
+        self.front_reused = 0                     # taps that reused a verified front PID (diagnostic)
 
     # -- lazy dependencies ------------------------------------------------------
 
@@ -395,6 +444,35 @@ class DesktopIO:
             return bool(fn())
         except Exception:
             return None
+
+    def _preflight_cached(self, name: str) -> bool | None:
+        """``_preflight`` with a granted answer reused for TCC_RECHECK_S (``fast_checks`` only)."""
+        if not (TCC_CACHE and self.fast_checks):
+            return self._preflight(name)
+        now = time.monotonic()
+        t = self._tcc_ok.get(name)
+        if t is not None and 0.0 <= now - t < TCC_RECHECK_S:
+            self.tcc_cached += 1
+            return True
+        value = self._preflight(name)
+        if value is True:
+            self._tcc_ok[name] = now
+        else:
+            self._tcc_ok.pop(name, None)
+        return value
+
+    def _drop_tcc(self, name: str) -> None:
+        """Forget a cached grant (after a failed capture / key post)."""
+        self._tcc_ok.pop(name, None)
+
+    def _post_access_ok(self) -> bool:
+        """``tap``'s permission check: the cached CGPreflightPostEventAccess grant with ``fast_checks``,
+        else (and whenever the preflight cannot answer) ``_accessibility_trusted`` as before."""
+        if TCC_CACHE and self.fast_checks:
+            value = self._preflight_cached("CGPreflightPostEventAccess")
+            if value is not None:
+                return value
+        return self._accessibility_trusted()
 
     def _accessibility_trusted(self) -> bool:
         value = self._preflight("CGPreflightPostEventAccess")
@@ -473,12 +551,16 @@ class DesktopIO:
         """
         displays = self._display_list()
         x, y, w, h = validate_roi(roi, [r for _, r in displays])
-        if self._preflight("CGPreflightScreenCaptureAccess") is False:
+        if self._preflight_cached("CGPreflightScreenCaptureAccess") is False:
             # If we skipped this check, the legacy API would "succeed" but return only
             # wallpaper and our own windows, so denial must be caught here.
             raise NativePermissionError(_CAPTURE_HELP)
-        image = self._capture_cgimage(x, y, w, h, displays)
-        pixels = self._cgimage_to_rgb(image)
+        try:
+            image = self._capture_cgimage(x, y, w, h, displays)
+            pixels = self._cgimage_to_rgb(image)
+        except BaseException:
+            self._drop_tcc("CGPreflightScreenCaptureAccess")   # ask again on the next call
+            raise
         ph, pw = pixels.shape[:2]
         self.last_capture_scale = (pw / w, ph / h)
         if native:
@@ -773,6 +855,7 @@ class DesktopIO:
         app shim, e.g. Chrome reported frontmost while the IQOS CLUB window is on top) to another target
         process; then that window's OWNER is returned, so keys and clicks go to the process that owns the
         visible top window (the screen capture shows that window too). Never another app."""
+        self._front_ok = None
         pid = self.frontmost_target_pid()
         if pid is None:
             return None
@@ -783,7 +866,38 @@ class DesktopIO:
                 return None
             if owner != pid:
                 self.last_front["owner"] = owner
+            self._front_ok = (time.monotonic(), owner)
             return owner
+        return pid
+
+    def note_front_verified(self, front_pid: Any, owner: Any) -> None:
+        """A caller's strict check passed just now: ``front_pid`` is the frontmost target
+        (``frontmost_target_pid``) and ``owner`` the owner of the top on-screen layer-0 window
+        (:func:`quartz_target_window` walks the same list). Accepted under the same rule as ``_frontmost_pid``;
+        anything else clears it."""
+        self._front_ok = None
+        try:
+            front_pid, owner = int(front_pid), int(owner)
+        except Exception:
+            return
+        if not self.strict_frontmost or front_pid <= 0 or owner <= 0:
+            return
+        if owner != front_pid and not (self.target_pid is None and self.is_target_pid(owner)):
+            return
+        if self.target_pid is not None and front_pid != self.target_pid:
+            return
+        self._front_ok = (time.monotonic(), owner)
+
+    def _recent_front_pid(self) -> int | None:
+        """The PID a strict check verified at most FRONT_REUSE_S ago (``fast_checks`` only), else None."""
+        if not (FRONT_REUSE and self.fast_checks and self.strict_frontmost):
+            return None
+        got = self._front_ok
+        if got is None:
+            return None
+        t, pid = got
+        if not 0.0 <= time.monotonic() - t <= FRONT_REUSE_S:
+            return None
         return pid
 
     def _top_window_owner(self) -> int | None:
@@ -899,14 +1013,19 @@ class DesktopIO:
         with self._lock:
             if self.emergency_pressed():
                 return False
-            if not self._accessibility_trusted():
+            if not self._post_access_ok():                     # cached grant on Snake runs
                 raise NativePermissionError(_ACCESSIBILITY_HELP)
-            try:
-                pid = self._frontmost_pid()
-            except NativeUnavailableError:
-                raise
-            except Exception:
-                return False
+            pid = self._recent_front_pid()                      # verified <= FRONT_REUSE_S ago
+            if pid is not None:
+                self.front_reused += 1
+            else:
+                try:
+                    pid = self._frontmost_pid()
+                except NativeUnavailableError:
+                    raise
+                except Exception:
+                    return False
+            self._front_ok = None                               # one key per verification
             if pid is None:
                 return False
             dest = pid if self.post_mode == "pid" else None
@@ -916,7 +1035,11 @@ class DesktopIO:
                     self._release_key_locked(other)
                 except Exception:
                     pass
-            self._post_key(keycode, True, dest)
+            try:
+                self._post_key(keycode, True, dest)
+            except BaseException:
+                self._drop_tcc("CGPreflightPostEventAccess")   # ask again on the next key
+                raise
             self._held[keycode] = dest
             if hold > 0.0:
                 token = object()
@@ -1282,6 +1405,8 @@ def quartz_target_window(io: Any, window_id: Any = None, min_size: tuple[int, in
                 return False
         opts=q.kCGWindowListOptionOnScreenOnly|q.kCGWindowListExcludeDesktopElements
         first=None
+        top=None
+        note=getattr(io,'note_front_verified',None)     # the key's focus check can reuse this one
         for info in q.CGWindowListCopyWindowInfo(opts,q.kCGNullWindowID) or ():
             if int(info.get('kCGWindowLayer',0))!=0:
                 continue
@@ -1289,7 +1414,13 @@ def quartz_target_window(io: Any, window_id: Any = None, min_size: tuple[int, in
             w,h=float(b.get('Width',0)),float(b.get('Height',0))
             if w<2 or h<2:
                 continue
-            if not is_target(int(info.get('kCGWindowOwnerPID',-1))):
+            owner=int(info.get('kCGWindowOwnerPID',-1))
+            if top is None:
+                top=owner
+                if callable(note):
+                    # the strict frontmost rule of DesktopIO._frontmost_pid: front target + target-owned top window
+                    note(pid,owner)
+            if not is_target(owner):
                 if first is None:
                     return None              # another app's window in front of every Chrome window
                 continue
@@ -1385,6 +1516,7 @@ class DeadlineCapture:
         th.start()
 
     def _run(self, gen: int) -> None:
+        set_thread_qos_interactive()        # no-op off macOS / with THREAD_QOS off
         while True:
             with self._lock:
                 while self._gen == gen and (self._job is None or self._job.get("taken")):

@@ -5,6 +5,9 @@ import sys
 import tempfile
 import time
 import unittest
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from v18_pin import v18_strategy  # noqa: E402  (v19)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -64,6 +67,7 @@ class TickTests(unittest.TestCase):
         del tm2_t, cells
 
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class LeadTests(unittest.TestCase):
     def test_horizon_and_slack_from_phase(self):
         tm = FlowTiming(use_store=False, seed_tick_ms=200, seed_latency_ms=100)
@@ -93,6 +97,15 @@ class LeadTests(unittest.TestCase):
         old_lf = Controller.FLOW_LEAD_FIXED_V18B
         Controller.FLOW_LEAD_FIXED_V18B = False
         self.addCleanup(setattr, Controller, "FLOW_LEAD_FIXED_V18B", old_lf)
+        # v18.2: likewise the 145 ms lead_min (FLOW_LEAD_MIN_V18C, live timing.md section 4) is judged in the scored sim
+        old_lm = Controller.FLOW_LEAD_MIN_V18C
+        Controller.FLOW_LEAD_MIN_V18C = False
+        self.addCleanup(setattr, Controller, "FLOW_LEAD_MIN_V18C", old_lm)
+        # v18.3: the exit-turn exemption (FLOW_EXIT_TURN_V18D) chains exit keys, which this 120 ms RTT model lands late
+        # (the round's path changes); it is judged in the scored sim
+        old_ex = Controller.FLOW_EXIT_TURN_V18D
+        Controller.FLOW_EXIT_TURN_V18D = False
+        self.addCleanup(setattr, Controller, "FLOW_EXIT_TURN_V18D", old_ex)
 
         def mk(tracker):
             c = Controller(None, kind="flow", tracker=tracker, input_delay_ms=0)
@@ -223,6 +236,16 @@ class KeyHoldTests(unittest.TestCase):
 
 
 class StoreTests(unittest.TestCase):
+    def setUp(self):
+        # a 150 ms tick at L2 is synthetic (the server runs L2 at 180): the v18.5 tick band is not part of this test
+        from arena_bot import flow_timing as ft
+        self._band = ft.TICK_BAND_V18G
+        ft.TICK_BAND_V18G = False
+
+    def tearDown(self):
+        from arena_bot import flow_timing as ft
+        ft.TICK_BAND_V18G = self._band
+
     def test_learned_values_seed_the_next_round(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "flow_timing.json")

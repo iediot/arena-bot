@@ -65,9 +65,12 @@ def st(snake, food=()):
 class LengthEstimateTests(unittest.TestCase):
     def setUp(self):
         self._saved = Controller.FLOW_LENGTH_EST
+        self._saved196 = Controller.LEN_CONFIRM_V196
+        Controller.LEN_CONFIRM_V196 = False     # v19.6: a one-frame +1 waits a frame (tests/test_flow_v196.LenConfirm)
 
     def tearDown(self):
         Controller.FLOW_LENGTH_EST = self._saved
+        Controller.LEN_CONFIRM_V196 = self._saved196
 
     def ctrl(self):
         c = Controller.__new__(Controller)

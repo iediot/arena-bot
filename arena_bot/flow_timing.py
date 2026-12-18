@@ -119,6 +119,27 @@ LEAD_OPEN_MS = 157.0
 LEAD_OPEN_OVER_T_MS = 40.0
 LEAD_EARLY_FATAL_MS = 140.0
 LEAD_WALL_UNDER_T_MS = 10.0
+# v19.6: a turn whose landing one cell late is fatal and one cell early
+# is not (the controller's late_fatal) aims this much earlier than the open lead, at most T + latency - LATE_FATAL_EARLY_MS
+# (a key that fast still lands on its cell, not one early)
+LEAD_LATE_FATAL_EXTRA_MS = 27.0
+LATE_FATAL_EARLY_MS = 20.0
+# v19.6 SPEED_DETECT_V196: the boost ends at the first steady drawn cell interval of at least SPEED_DETECT_FRAC x the slow
+# tick (and at most SPEED_DETECT_MAX x it) from SPEED_DETECT_FROM_S after the pickup
+SPEED_DETECT_FROM_S = 4.5
+SPEED_DETECT_FRAC = 0.9
+SPEED_DETECT_MAX = 1.35
+SPEED_DETECT_N = 2              # consecutive slow intervals (sim 100-149: one interval at 0.85 gave false ends)
+# v19.8 SPEED_HOLD_V198: the 5.05 s timer reverted the tick
+# 100 -> 150 ms at 536.37 while the drawn cells still came every 101-115 ms (the second lightning's boost ran on); every
+# key after it was timed with the slow tick and the urgent 'u' for (16, 12) landed two cells late at (18, 12) into the
+# bar (18, 11). At the timer's end the boost is held while the last SPEED_HOLD_N drawn single-cell intervals are fast
+# (their mean at most SPEED_HOLD_FAST_FRAC x the slow tick) and the newest ended within SPEED_HOLD_RECENT_T slow ticks, at most
+# SPEED_HOLD_MAX_S past the timer; a slow interval (or none in time) ends it as before.
+SPEED_HOLD_N = 2
+SPEED_HOLD_FAST_FRAC = 0.8
+SPEED_HOLD_RECENT_T = 1.2
+SPEED_HOLD_MAX_S = 1.0
 LEAD_MIN_MS = 125.0
 DELTA_SEED_MS = 34.0                   # frame time -> key time (live v17 median 34 ms, p5/p95 28/57)
 # v18a (latency floor): the band learner took the middle of (hi - T, hi], and for a hit hi is the lead the key was
@@ -165,18 +186,134 @@ START_MIN_SAMPLES = 3
 # T4 (LEAD_FIXED_V18B): the open aim is 180 ms (at most T + 40 under the lightning) and only a slow pipeline
 #     (L + 45 > 180) lengthens it; v18 aimed at max(157, L + 45).
 LEAD_OPEN_V18B_MS = 180.0
+# ---- v18.2 (A) timing follow-ups. Class switches off here,
+# the Snake controller turns them on per instance (Controller.FLOW_*_V18C).
+# CHAIN_ACK_V18C (#1): a promoted chained key (the second key of a pair, pending once the first turn landed) is given
+#     L + CHAIN_ACK_TICKS T from its own send time before its acknowledgement is given up (was max(0.3, L + 1.5 T):
+#     313 of 391 live v18.1 chained keys showed after that limit, 111 false lost turns, 6 wrong "Hold escape" keys).
+CHAIN_ACK_TICKS = 3.0
+# LEAD_MIN_V18C (#3): the smallest lead of a timed key 145 ms (was 125): keys aimed at 125-145 ms landed late
+#     13-17 % of the time (phase noise), keys at 170-210 ms 2 %.
+LEAD_MIN_V18C_MS = 145.0
+# TICK_TABLE_V18C (#5): the measured server ticks (v17, v18 and v18.1 agree within 1 ms) as the nominal table, a saved
+#     seed clamped to +-3 % of it, and only the median of a level's steady tick samples is saved (the value at the
+#     level-change / death flush was the transient: L5 133.6 saved against 152.5 true).
+LEVEL_TRUE_TICK_MS = {1: 190.0, 2: 178.5, 3: 167.0, 4: 163.5, 5: 152.5}
+SEED_TOL_V18C = 0.03
+STEADY_MIN_SAMPLES = 8
+# BAYES_PRIOR_V18C (#6): the latency prior mean is a fixed 105 ms (the saved posterior sat near the 85 ms floor and
+#     each round's prior pulled the next one down); the saved latency is not loaded.
+BAYES_PRIOR_V18C_MS = 105.0
+# v18.2 (A) lightning (speed x1.43 for 5.5 s; sim v18c-B with lightning at every level: 25 of 68 noisy deaths within
+# 5.5 s of a pickup; landings in the first 0.5 s 28 % early, 5.5-6.5 s 11-25 % early, noisy late 20 % all along):
+# SPEED_ANCHOR_V18C: the item vanishes with the pickup snapshot, before the drawn head enters the item cell; the
+#     move into the item cell still comes one OLD tick after the last arrival (then fast ticks): the anchor is moved by
+#     T_old - T_fast when the head is not on the item cell yet (and at the expiry by T_fast - T_slow, mirrored).
+# SPEED_GLIDE_V18C: the client glides each snapshot over 1.25 x measuredInterval, an EMA (0.2) of the arrival
+#     intervals: after a speed change the drawn glide is still the old one for a few ticks, so the drawn progress is
+#     converted into time with that modelled interval (only while it differs from the tick by >= GLIDE_EPS_MS).
+# SPEED_EXPIRY_V18C: the effect ends 5.5 s after the server's pickup tick: the revert is timed from the pickup's
+#     drawn arrival (estimated), not from the frame the pickup was seen on (0.06-0.15 s later).
+# SPEED_LEAD_V18C: the input latency is in ms, not in ticks: while the lightning runs lead_min is not clamped to 0.95 x
+#     the boosted tick (99.7 ms at L5, below the latency: 15-23 % late in the noisy sim) but keeps its normal value; the
+#     open lead (T + 40) and the wall target (T - 10, at least lead_min) stay on the boosted tick: a lead above
+#     latency + T lands a tick early (tried: 180 ms open lead while boosted, early 2 -> 6 %).
+# SPEED_GRADE_V18C: for SPEED_GRADE_TICKS ticks after a pickup or an expiry the drawn glide is distorted, so the landings
+#     seen then are not graded into the aim or the latency posterior (truth harness, noisy: graded early 16-25 % in the
+#     first 0.5 s against 2-11 % really early).
+SPEED_GRADE_TICKS = 8
+GLIDE_EMA = 0.2
+GLIDE_EPS_MS = 1.0
+# ---- v18.3 (A)
+# FZ_TICK_V18D / TICK_FLOOR_V18D (deaths.md C5): the frames after a display freeze fast-forward the drawn snake one cell
+#     per frame (~60 ms): live 101030 learned 100 ms against 165 real (391.8 s), 112549 102 against 156. The controller
+#     calls skip_tick_samples(n) on the first frame after a freeze; no sample is taken below the level's measured tick
+#     (LEVEL_TRUE_TICK_MS) / TICK_FLOOR_FRAC, divided by the speed factor while the lightning runs (the server ticks are
+#     constants: a shorter interval is a catch-up or a misread).
+CHAIN_MIN_GAP_S = 0.05      # v18.3: the first key's least hold before a chained key replaces it
+# ---- v18.4
+# CORNER_ANCHOR_V18E: on the first frame of a cell entered by a turn, a drawn heading that is not the move's direction
+#     (the head is read with its old heading: v18.3 live 11.3 % of those frames) means the progress was measured along
+#     the wrong axis; the arrival is anchored without it (the no-progress fallback). Live v18.3, 701 such frames:
+#     anchor error median -77 ms -> -13 ms; frames read with the right heading are not affected (230217: 292.018 key
+#     sent ~80 ms early from such an anchor).
+CORNER_ANCHOR_V18E = True
+# ---- v18.6
+# EARLY_CONFIRM_V18H: a turn acknowledged only by the drawn heading (the head moved along the old axis, or the turn is
+#     seen in the same cell) while the head is still on the old line short of the planned turn cell is not graded
+#     "early" at once: the client draws the new heading ahead of the server's turn (key -> ack 82-139 ms). The key stays
+#     in flight (the controller keeps waiting: no re-plan and no new key from the wrong cell) and the next cell change
+#     grades it: a move along the key's direction from that cell is early, the move into the planned cell a hit. Live
+#     v18.4: 7 deaths re-planned from such a cell (035514, 032723, 040137, 045006, 022745, 185033, 235401).
+EARLY_CONFIRM_V18H = True
+# ---- v18.5
+# TICK_BAND_V18G: the learned tick is read inside a band around the level's server tick (LEVEL_NOMINAL_TICK_MS, divided
+#     by the speed factor while the lightning runs). The server ticks are constants: over 20-move spans of the v18.3
+#     live frames every round ran at 190 / 180 / 170 / 160 / 150 ms (+-1 %); the recorder's 'speed' median (165 at L4)
+#     is quantised by the frame gaps. The per-move arrival intervals scatter by about 21 % (sd), so the median of 15
+#     sits below 0.92 x the server tick at 5-13 % of the key sends (live 121816 / 122326: 138.6 / 140.5 ms at L4, a
+#     cell early; three low samples in a row also replace the window: 0.77 x in a noisy test run). An estimate outside
+#     TICK_BAND_TRUST_* of the band centre is left alone (an unseen lightning reads ~0.70 x, a level misread): the
+#     learner decides there. Needs the level from the HUD (``_level_seen``).
+TICK_BAND_V18G = True
+TICK_BAND_LO = 0.95
+TICK_BAND_HI = 1.05
+TICK_BAND_TRUST_LO = 0.76
+TICK_BAND_TRUST_HI = 1.25
+TICK_FLOOR_FRAC = 1.2
+# ---- v18.7
+# SPEED_NO_STACK_V18I: a second lightning taken while one runs does not divide the tick again (live 164116 at 136.03:
+#     89.8 ms against a measured 126-130; the game does not stack the boost): the end time is extended, the tick kept.
+# BOOST_END_NOMINAL_V18I: when the boost ends and the level is known from the HUD, the tick is the level's server tick
+#     (LEVEL_NOMINAL_TICK_MS) at once, with a full window of samples, instead of re-learning it from the distorted
+#     moves right after the expiry (live: 119 -> 171 -> 189 -> 171 ms in 0.8 s, read as suspect timing, which held the
+#     direct turn and sent the route into the corner of the death at 143.5 s).
+# ``speed_event_t``: the time of the last pickup / expiry / extension (the controller's suspect check ignores the tick
+#     jump a speed event explains).
+SPEED_NO_STACK_V18I = True
+BOOST_END_NOMINAL_V18I = True
+# ---- v18.7 latency / landing precision. Class switches off here (the unit tests of the
+# earlier aims construct FlowTiming directly); the Snake controller turns them on per instance (Controller.FLOW_*_V18I).
+# PHASE_FIT_V18I: the game buffers a key per server tick, so a key lands on plan whenever it reaches the server inside
+#     the right inter-tick window; what decides the landing is how well the bot knows the server's tick clock. v18.6
+#     re-anchored that clock on the first frame of every new cell, so each cell's snapshot jitter and the frame's own
+#     measurement noise went straight into the key's lead (robust sd 33 ms against the recordings' smoothed clock).
+#     The server ticks are constants (190/180/170/160/150 ms, +-1 %), so the phase is the median of the last
+#     PHASE_FIT_N cell arrivals projected forward by the level's server tick. Any outside change of the anchor (stall,
+#     freeze, lightning, wrap, level, jump) restarts the fit; a break of more than PHASE_FIT_BREAK x T restarts it too.
+# PRECISE_POST_V18I: the key goes out on the frame before the one that would pass its lead target, and the app holds
+#     the post until the exact target instant (``post_deadline``), instead of the first frame at or below target +
+#     frame/2 (+-15 ms of quantisation at the 30 ms loop, plus the send-delay spread).
+# LEAD_LEVEL_V18I: open turns aim at the per-level centre of the landing window (LEAD_OPEN_LEVEL_MS) instead of the
+#     fixed 180 ms (v18.1 T4), outside the lightning.
+PHASE_FIT_N = 8
+PHASE_FIT_MIN = 3
+PHASE_FIT_BREAK = 0.5
+PRECISE_FRAME_MULT = 1.3
+PRECISE_MAX_HOLD_S = 0.08
+LEAD_OPEN_LEVEL_MS = {1: 195.0, 2: 191.0, 3: 183.0, 4: 170.0, 5: 163.0}   # window centre per level (v18.4 recordings)
+# v18.3 CELL_JITTER_V18D: per-cell snapshot jitter, the median |raw arrival - smoothed run arrival| over the last
+# JITTER_N steady cells (sections 1.5 and 4: 3-15 ms in calm v17 sessions, 13-25 ms
+# in noisy v18 ones). The run arrival is an alpha-beta line (phase JITTER_ALPHA, period JITTER_BETA), so a few ms of
+# tick error do not read as jitter. flow_core.timing_dict reads it as ``cell_jitter_ms`` (the lightning gate).
+JITTER_N = 30
+JITTER_MIN_N = 8
+JITTER_ALPHA = 0.3
+JITTER_BETA = 0.05
 
 
-def sanitise_seed_tick(level, tick):
-    """v18.1 (T2): the saved tick seed of ``level`` brought into its plausible range (None: no usable seed)."""
+def sanitise_seed_tick(level, tick, v18c=False):
+    """v18.1 (T2): the saved tick seed of ``level`` brought into its plausible range (None: no usable seed).
+    v18.2 (TICK_TABLE_V18C, ``v18c``): the measured tick table and +-3 %."""
     if not isinstance(tick, (int, float)) or not (MIN_TICK_MS <= tick <= MAX_TICK_MS):
         return None
-    nom = LEVEL_NOMINAL_TICK_MS.get(level)
+    nom = (LEVEL_TRUE_TICK_MS if v18c else LEVEL_NOMINAL_TICK_MS).get(level)
     if nom is None:
         return float(tick)
     if abs(tick / nom - 1.0) > SEED_TOL_FAR:
         return float(nom)
-    return float(max(nom * (1.0 - SEED_TOL), min(nom * (1.0 + SEED_TOL), tick)))
+    tol = SEED_TOL_V18C if v18c else SEED_TOL
+    return float(max(nom * (1.0 - tol), min(nom * (1.0 + tol), tick)))
 
 
 def default_store_path() -> Optional[Path]:
@@ -283,7 +420,25 @@ class FlowTiming(InputTiming):
     BAYES_V18B = False          # v18.1 T3: Bayes scale 25 ms, cap 300 ms, lead_min >= L + 15
     LEAD_FIXED_V18B = False     # v18.1 T4: open aim a fixed 180 ms lead
     START_SEED_V18B = False     # v18.1 follow-up 7: level start keeps the seed tick (START_SKIP, START_MIN_SAMPLES)
+    CHAIN_ACK_V18C = False      # v18.2 #1: a promoted chained key waits L + 3 T for its ack (and note_lost resets it)
+    LEAD_MIN_V18C = False       # v18.2 #3: LEAD_MIN_V18C_MS (145) instead of LEAD_MIN_MS (125)
+    TICK_TABLE_V18C = False     # v18.2 #5: measured tick table, +-3 % seeds, only a steady-sample median is saved
+    BAYES_PRIOR_V18C = False    # v18.2 #6: latency prior mean fixed at 105 ms, the saved latency not loaded
+    SPEED_ANCHOR_V18C = False   # v18.2 lightning: the move into the item cell still takes the old tick (anchor moved)
+    SPEED_GLIDE_V18C = False    # v18.2 lightning: drawn progress converted with the client's lagging glide interval
+    SPEED_EXPIRY_V18C = False   # v18.2 lightning: the revert timed from the pickup's arrival (+ the mirrored anchor)
+    SPEED_LEAD_V18C = False     # v18.2 lightning: the lead clamps use the un-boosted tick while the lightning runs
+    SPEED_GRADE_V18C = False    # v18.2 lightning: landings in the first ticks after a pickup / expiry are not graded
     JUMP_V18 = False            # v18a (C2 consumer): a ``state.jumped`` frame re-anchors the phase and is not graded
+    # v18.3 (A) switches, off on the class; the controller turns them on per instance (Controller.FLOW_*_V18D)
+    FZ_TICK_V18D = False        # C5: no tick samples on the catch-up moves after a display freeze (skip_tick_samples)
+    TICK_FLOOR_V18D = False     # C5: no tick sample below the level's measured tick / TICK_FLOOR_FRAC (/ the boost)
+    CHAIN_MIN_GAP_V18D = False  # 30 ms loop: a chained key waits CHAIN_MIN_GAP_S after the first (chain_ready)
+    CELL_JITTER_V18D = False    # v18.3: ``cell_jitter_ms`` (per-cell snapshot jitter) for flow_core's lightning gate
+    # v18.7 switches, off on the class; the controller turns them on per instance (Controller.FLOW_*_V18I)
+    PHASE_FIT_V18I = False      # the tick phase from the last PHASE_FIT_N cells and the level's server tick
+    PRECISE_POST_V18I = False   # hold a timed key to its exact lead target (``post_deadline``)
+    LEAD_LEVEL_V18I = False     # open lead target per level (LEAD_OPEN_LEVEL_MS)
     # v16: the visual acknowledgement of a key is given up after the latency plus the cells it was planned ahead
     # plus 1.5 ticks (at least 0.3 s); v15 waited 3 ticks past the current horizon, about 1 s at the lightning tick
     # (live v14 120203: the snake ran into the wall while the controller waited). See Controller.FLOW_NO_REVERSE.
@@ -348,6 +503,11 @@ class FlowTiming(InputTiming):
         self.level_changes = 0
         self.level_samples = 0                      # v13: tick samples since the round or level started
         self._start_moves = 0                       # v18.1 S7: move intervals since the round or level started
+        self._steady_ticks: list[float] = []        # v18.2 #5: steady tick samples of this level (saved as a median)
+        self._jit_res: deque = deque(maxlen=JITTER_N)  # v18.3: |raw - smoothed| arrival residuals, ms (session-wide)
+        self._jit_line: Optional[tuple] = None      # v18.3: (smoothed arrival s, period ms, last raw arrival s)
+        self._promoted_time: Optional[float] = None  # v18.2 #1: send time of the promoted chained key
+        self._glide_mi: Optional[float] = None      # v18.2 lightning: modelled client glide interval (ms), or None
         self._bayes: deque = deque(maxlen=BAYES_N)  # v18a: (lead ms, result, tick ms) of graded first keys
         self._lat_bayes: Optional[float] = None
         self._delta_ms = DELTA_SEED_MS
@@ -356,6 +516,14 @@ class FlowTiming(InputTiming):
         self._last_key = None
         self._prev_turned = False
         self.last_lead_ms: Optional[float] = None
+        self._pf: deque = deque(maxlen=PHASE_FIT_N)     # v18.7: (cell count, raw arrival s) since the last restart
+        self._pf_k = 0
+        self._pf_raw: Optional[float] = None            # the raw anchor the fit belongs to (None: no fit)
+        self._pf_arr: Optional[float] = None            # the fitted arrival of that anchor's snapshot
+        self._pf_T: Optional[float] = None
+        self._post_base: Optional[float] = None         # v18.7: arrival of the key's target snapshot (s)
+        self._post_target: Optional[float] = None       # its lead target (ms)
+        self._post_frame: Optional[float] = None        # the frame time should_wait computed them on
         self._stall_reset()
 
     def _stall_reset(self) -> None:
@@ -486,6 +654,7 @@ class FlowTiming(InputTiming):
         super().reset_tracking()
         # the stall memory (head, clocks, sample log, guard) survives: see _stall_observe
         self._arrival = self._prev_arrival = None
+        self._jit_line = None
         self._last_mv = None
         self._chain = None
         self._planned = self._planned_k = None
@@ -495,6 +664,7 @@ class FlowTiming(InputTiming):
         old_level = self.level
         if level is not None:
             self.level = int(level)
+            self._level_seen = True         # v18.3 (C5): the level came from the HUD (the tick floor needs it)
         key = f"{int(width)}x{int(height)}:L{self.level}"
         if key == self.board_key:
             return
@@ -512,6 +682,7 @@ class FlowTiming(InputTiming):
             # v18.1 T2: the event time is this frame (``now``), else the last observation (read before the clear)
             ev_t = now if now is not None else (self._obs_times[-1] if self._obs_times else None)
             self._arrival = self._prev_arrival = None
+            self._jit_line = None
             self._chain = None
             self._planned = self._planned_k = None
             if self.level in LEVEL_SEED_TICK_MS:
@@ -522,14 +693,21 @@ class FlowTiming(InputTiming):
                     self.seed_tick_ms = LEVEL_NOMINAL_TICK_MS[self.level]
             else:
                 self._tick_event_t = self._obs_times[-1] if self._obs_times else None
+            if self.TICK_TABLE_V18C and self.level in LEVEL_TRUE_TICK_MS:
+                self.seed_tick_ms = LEVEL_TRUE_TICK_MS[self.level]     # v18.2 #5: the measured server tick
             self.level_changes += 1
             self.level_samples = 0
             self._start_moves = 0
-        if self.TICK_SEED_V18B:
+        if self.TICK_TABLE_V18C:
+            self._steady_ticks = []
+            tick = sanitise_seed_tick(self.level, tick, v18c=True)
+        elif self.TICK_SEED_V18B:
             tick = sanitise_seed_tick(self.level, tick)
         if isinstance(tick, (int, float)) and MIN_TICK_MS <= tick <= MAX_TICK_MS:
             self.seed_tick_ms = float(tick)
-        if isinstance(lat, (int, float)) and 0 <= lat <= 400:
+        if self.BAYES_PRIOR_V18C:
+            self.seed_latency_ms = BAYES_PRIOR_V18C_MS             # v18.2 #6: the saved posterior is not loaded
+        elif isinstance(lat, (int, float)) and 0 <= lat <= 400:
             self.seed_latency_ms = float(lat)
         self._seeded_from = key if row else None
 
@@ -537,8 +715,27 @@ class FlowTiming(InputTiming):
     @property
     def tick_ms(self) -> Optional[float]:
         if self._tick is not None:
+            if TICK_BAND_V18G:
+                return self._tick_banded(self._tick)
             return self._tick
         return self.seed_tick_ms
+
+    def _tick_band_centre(self) -> Optional[float]:
+        """v18.5 (TICK_BAND_V18G): the server tick now (level from the HUD, boost included), or None (unknown)."""
+        if not getattr(self, "_level_seen", False):
+            return None
+        base = LEVEL_NOMINAL_TICK_MS.get(int(self.level or 0))
+        if base is None:
+            return None
+        rv = getattr(self, "_speed_revert", None)
+        return base / (float(rv[1]) if rv is not None and rv[1] else 1.0)
+
+    def _tick_banded(self, tick: float) -> float:
+        """v18.5 (TICK_BAND_V18G): ``tick`` inside [TICK_BAND_LO, TICK_BAND_HI] x the server tick (see the switch)."""
+        c = self._tick_band_centre()
+        if c is None or not (TICK_BAND_TRUST_LO * c <= tick <= TICK_BAND_TRUST_HI * c):
+            return tick
+        return max(TICK_BAND_LO * c, min(TICK_BAND_HI * c, tick))
 
     @property
     def latency_ms(self) -> float:
@@ -614,10 +811,24 @@ class FlowTiming(InputTiming):
                 else:
                     base, coef = self._arrival, -1.0
                 self.wrap_clock = getattr(self, "wrap_clock", 0) + 1
+            elif (CORNER_ANCHOR_V18E and turned and progress is not None and state.direction is not None
+                  and state.direction != mv_dir):
+                # v18.4: corner-lag heading read: the progress is along the old axis; anchor as with no progress
+                base, coef = now - 0.5 * self.frame_ms / 1000.0, glide
+                self.corner_anchor_fixes = getattr(self, "corner_anchor_fixes", 0) + 1
             elif progress is not None and -0.55 <= progress <= 0.55 and not wrapped:
                 base, coef = now, (progress + 0.5) * speed + glide
             else:
                 base, coef = now - 0.5 * self.frame_ms / 1000.0, glide
+            gm = getattr(self, "_glide_mi", None)
+            if self.SPEED_GLIDE_V18C and gm is not None and T:
+                # v18.2 lightning: the client's measuredInterval follows the arrival intervals (EMA 0.2 per snapshot)
+                for _ in range(max(1, steps)):
+                    gm = min(400.0, max(80.0, (1.0 - GLIDE_EMA) * gm + GLIDE_EMA * T))
+                self._glide_mi = gm if abs(gm - T) >= GLIDE_EPS_MS else None
+                if not wrapped:
+                    coef *= gm / T
+                    self.glide_scaled = getattr(self, "glide_scaled", 0) + 1
             arrival = base - coef * T / 1000.0
             straight_ok = (not self.TICK_STRAIGHT_V18 or self.TICK_LEARN_V18B
                            or (steps == 1 and mv_dir is not None and not turned and not self._prev_turned))
@@ -628,8 +839,18 @@ class FlowTiming(InputTiming):
                 if self.TICK_SAME_T and parts is not None and parts[0] == self._arrival:
                     prev_arrival = parts[1] - parts[2] * T / 1000.0     # the previous arrival with today's T
                 per = (arrival - prev_arrival) * 1000.0 / steps
-                if MIN_TICK_MS <= per <= MAX_TICK_MS:
+                if steps == 1:              # v19.8 SPEED_HOLD_V198: the drawn single-cell intervals
+                    pers = getattr(self, "_v198_pers", None)
+                    if pers is None:
+                        pers = self._v198_pers = deque(maxlen=4)
+                    pers.append((now, per))
+                if self.SPEED_DETECT_V196 and steps == 1:
+                    self._speed_end_detect(per, now)
+                if MIN_TICK_MS <= per <= MAX_TICK_MS and not self._tick_rejected(per):
                     self._add_tick(per)
+                    self._jitter_note(arrival, steps)
+            if self.PHASE_FIT_V18I:
+                self._phase_fit_note(arrival, steps, wrapped)
             self._prev_arrival, self._arrival = self._arrival, arrival
             self._arrival_parts = (arrival, base, coef)
         # Chain: both turns may become visible in one frame (dropped frames).
@@ -637,7 +858,22 @@ class FlowTiming(InputTiming):
         super().observe(state, now)
         seen = (not moved and getattr(state, "turn_seen", False) and prev is not None and prev.snake
                 and state.snake[0] == prev.snake[0])
-        if moved and pend[0] is not None and self._pending_dir is None:
+        if (EARLY_CONFIRM_V18H and pend[0] is not None and self._pending_dir is None and ch is None
+                and ((moved and mv_dir is not None and mv_dir != pend[0]) or seen)
+                and self._early_unconfirmed(prev, state, pend[0], self._early_h_old(prev, state, moved, mv_dir))):
+            # v18.6: provisional early: the key stays in flight until the next cell change grades it
+            self._pending_dir, self._pending_time, self._pending_head = pend
+            self.acknowledged -= 1
+            if (getattr(self, "_early_prov", None) or (None,))[0] != state.snake[0]:
+                self.early_unconfirmed = getattr(self, "early_unconfirmed", 0) + 1
+            self._early_prov = (state.snake[0], self._early_h_old(prev, state, moved, mv_dir))
+        elif moved and pend[0] is not None and self._pending_dir is None:
+            pv = getattr(self, "_early_prov", None)
+            if (EARLY_CONFIRM_V18H and pv is not None and prev is not None and prev.snake
+                    and prev.snake[0] == pv[0] and getattr(prev, "turn_seen", False)):
+                # v18.6: the frame before showed the provisional (early drawn) heading: grade from the old one
+                prev = replace(prev, direction=pv[1], turn_seen=False)
+            self._early_prov = None
             self._landed(prev, state, pend, arrival, mv_dir)
             if ch is not None:
                 self._promote_chain(state, ch)
@@ -658,6 +894,86 @@ class FlowTiming(InputTiming):
             self._record_landing(pend[0], pend[1], None, None, arrival, note="chain_both")
         self._maybe_save()
 
+    # ------------------------------------------------------- v18.7 phase fit
+    def _phase_T(self) -> Optional[float]:
+        """The server tick for the projection (ms): the level's nominal tick (boost included), or None when the level
+        is not known from the HUD (projected with the learned tick the fit is worse than the single-frame anchor:
+        a 5 % tick error over 4 cells of lag; 2c)."""
+        return self._tick_band_centre() or None
+
+    def _phase_fit_note(self, arrival: float, steps: int, wrapped: bool) -> None:
+        """Called on a move, before ``_arrival`` takes ``arrival``: extend or restart the run of cell arrivals."""
+        T = self._phase_T()
+        cont = (self._pf_raw is not None and self._arrival is not None and self._arrival == self._pf_raw
+                and not wrapped and not self._jump_frame and steps >= 1 and T
+                and self._pf_T is not None and abs(T - self._pf_T) < 0.02 * T
+                and not (hasattr(self, "unreliable") and self.unreliable(self._obs_times[-1] if self._obs_times else 0.0)))
+        if cont:
+            self._pf_k += steps
+            pred = self._pf_arr + steps * T / 1000.0
+            if abs(arrival - pred) * 1000.0 > PHASE_FIT_BREAK * T:
+                cont = False
+                self.phase_fit_breaks = getattr(self, "phase_fit_breaks", 0) + 1
+        if not cont:
+            self._pf.clear()
+            self._pf_k = 0
+        self._pf.append((self._pf_k, arrival))
+        self._pf_raw = arrival
+        self._pf_T = T
+        if T and len(self._pf) >= PHASE_FIT_MIN:
+            proj = sorted(a + (self._pf_k - k) * T / 1000.0 for k, a in self._pf)
+            n = len(proj)
+            self._pf_arr = proj[n // 2] if n % 2 else 0.5 * (proj[n // 2 - 1] + proj[n // 2])
+            self.phase_fit_used = getattr(self, "phase_fit_used", 0) + 1
+        else:
+            self._pf_arr = arrival
+
+    def phase_arrival(self) -> Optional[float]:
+        """The anchor the key timing uses: the fitted arrival (PHASE_FIT_V18I) while it belongs to the current
+        anchor, else the raw single-frame anchor."""
+        a = self._arrival
+        if (self.PHASE_FIT_V18I and a is not None and self._pf_raw is not None and a == self._pf_raw
+                and self._pf_arr is not None):
+            return self._pf_arr
+        return a
+
+    # ------------------------------------------------------- v18.7 precise post
+    def post_deadline(self, now: float) -> Optional[float]:
+        """PRECISE_POST_V18I: the monotonic time at which the key timed on frame ``now`` has exactly its lead target,
+        or None (not a timed key of this frame, or the switch off)."""
+        if (not self.PRECISE_POST_V18I or self._post_frame != now or self._post_base is None
+                or self._post_target is None):
+            return None
+        return self._post_base - self._post_target / 1000.0
+
+    def _early_h_old(self, prev, state, moved, mv_dir):
+        """v18.6: the heading before the turn: the move's direction, or (turn seen in the cell) the neck -> head of the
+        previous frame; the one stored with a provisional landing in this same cell (the previous frame then already
+        showed the new heading)."""
+        pv = getattr(self, "_early_prov", None)
+        if not moved and pv is not None and pv[0] == state.snake[0]:
+            return pv[1]
+        if moved:
+            return mv_dir
+        return _heading(prev) if prev is not None and prev.snake else None
+
+    def _early_unconfirmed(self, prev, state, d, h_old) -> bool:
+        """v18.6 (EARLY_CONFIRM_V18H): the turn ``d`` would be graded early from the head cell only because the drawn
+        heading changed: the head is on the old line (``h_old``) 1-3 cells short of the planned turn cell."""
+        planned = self._planned
+        if planned is None or h_old is None or d in (h_old, h_old.opposite) or not state.snake:
+            return False
+        cur = state.snake[0]
+        if cur == planned:
+            return False
+        for _ in range(3):
+            cur = state.neighbor(cur, h_old)
+            if cur is None:
+                return False
+            if cur == planned:
+                return True
+        return False
+
     @staticmethod
     def _both_turns_seen(prev: GameState, state: GameState, head0, d2: Direction) -> bool:
         """Both chained turns are visible: the heading is the chained key's direction.
@@ -676,6 +992,70 @@ class FlowTiming(InputTiming):
                 return False
         return True
 
+    def _jitter_note(self, arrival: float, steps: int) -> None:
+        """v18.3 (CELL_JITTER_V18D): one steady arrival into the per-cell jitter (not while the lightning runs).
+        Called before ``self._arrival`` moves on: the run continues only from the arrival it consumed last."""
+        if not self.CELL_JITTER_V18D:
+            return
+        T = self.tick_ms
+        if (getattr(self, "_speed_revert", None) is not None or not T
+                or (self.START_SEED_V18B and getattr(self, "_start_moves", 0) <= START_SKIP)):
+            self._jit_line = None           # the lightning, or the level's start transient: no steady arrival
+            return
+        line = getattr(self, "_jit_line", None)
+        if line is None or line[2] != self._arrival:
+            self._jit_line = (arrival, float(T), arrival)   # a new run (start, reset, level, lightning)
+            return
+        a, per, _raw = line
+        pred = a + steps * per / 1000.0
+        r = (arrival - pred) * 1000.0
+        if abs(r) > 0.5 * per:
+            self._jit_line = (arrival, float(T), arrival)   # a phase break (a misread or a missed cell): a new run
+            return
+        if getattr(self, "_jit_res", None) is None:
+            self._jit_res = deque(maxlen=JITTER_N)
+        self._jit_res.append(abs(r))
+        per = min(1.25 * T, max(0.8 * T, per + JITTER_BETA * r / max(1, steps)))
+        self._jit_line = (pred + JITTER_ALPHA * r / 1000.0, per, arrival)
+
+    @property
+    def cell_jitter_ms(self) -> Optional[float]:
+        """v18.3: median |raw - smoothed| per-cell arrival over the last JITTER_N steady cells (ms), None while fewer
+        than JITTER_MIN_N are known or with CELL_JITTER_V18D off (flow_core then estimates it from the tick samples)."""
+        if not self.CELL_JITTER_V18D:
+            return None
+        xs = list(getattr(self, "_jit_res", None) or ())
+        if len(xs) < JITTER_MIN_N:
+            return None
+        return float(statistics.median(xs))
+
+    def skip_tick_samples(self, moves: int) -> None:
+        """v18.3 (C5): the next ``moves`` observed moves give no tick sample (catch-up frames after a display freeze)."""
+        if self.FZ_TICK_V18D:
+            self._tick_skip = max(int(getattr(self, "_tick_skip", 0) or 0), int(moves))
+
+    def _tick_floor_ms(self) -> Optional[float]:
+        """v18.3 (C5): the shortest plausible tick interval now, or None (level unknown)."""
+        base = LEVEL_TRUE_TICK_MS.get(int(self.level or 0))
+        if base is None or not getattr(self, "_level_seen", False):
+            return None
+        rv = getattr(self, "_speed_revert", None)
+        factor = float(rv[1]) if rv is not None and rv[1] else 1.0
+        return base / factor / TICK_FLOOR_FRAC
+
+    def _tick_rejected(self, per: float) -> bool:
+        """v18.3 (C5): this interval is no tick sample (a catch-up move after a freeze, or faster than the server)."""
+        if self.FZ_TICK_V18D and getattr(self, "_tick_skip", 0) > 0:
+            self._tick_skip -= 1
+            self.fz_tick_skips = getattr(self, "fz_tick_skips", 0) + 1
+            return True
+        if self.TICK_FLOOR_V18D:
+            fl = self._tick_floor_ms()
+            if fl is not None and per < fl:
+                self.tick_floor_rejects = getattr(self, "tick_floor_rejects", 0) + 1
+                return True
+        return False
+
     def _add_tick(self, per: float) -> None:
         if self.START_SEED_V18B:
             self._start_moves = getattr(self, "_start_moves", 0) + 1
@@ -686,6 +1066,14 @@ class FlowTiming(InputTiming):
         cur = self._tick
         self.level_samples = getattr(self, "level_samples", 0) + 1
         self._arr_samples.append(per)
+        if (self.TICK_TABLE_V18C and getattr(self, "_speed_revert", None) is None
+                and self.level_samples > 2 * START_MIN_SAMPLES and not self.unreliable(self._obs_now)):
+            st = getattr(self, "_steady_ticks", None)
+            if st is None:
+                st = self._steady_ticks = []
+            st.append(per)                  # v18.2 #5: a steady sample (no lightning, past the start, no stall)
+            if len(st) > 400:
+                del st[:200]
         run = 3
         if self.TICK_GUARD_V18:
             ev = getattr(self, "_tick_event_t", None)
@@ -793,6 +1181,11 @@ class FlowTiming(InputTiming):
                     self.early += 1
                 elif res == "late":
                     self.late += 1
+        if (self.SPEED_GRADE_V18C and res in ("hit", "early", "late") and self._obs_times
+                and self._obs_times[-1] <= getattr(self, "_speed_nograde_until", -1.0)):
+            # v18.2 lightning: the glide is distorted right after a speed change: kept out of the aim and the posterior
+            self.speed_ungraded = getattr(self, "speed_ungraded", 0) + 1
+            res = "speed_" + res
         if not self._landing_chained and res in ("late", "early"):
             step = AIM_LATE_STEP if res == "late" else -AIM_EARLY_STEP
             self.aim = max(AIM_MIN, min(AIM_MAX, self.aim + step))
@@ -850,6 +1243,8 @@ class FlowTiming(InputTiming):
         """v18a: posterior mean of the latency under the censored landing model (see BAYES_*)."""
         import numpy as np
         mu = max(BAYES_LAT_MIN_MS, min(LAT_MAX_MS, self.seed_latency_ms))
+        if self.BAYES_PRIOR_V18C:
+            mu = BAYES_PRIOR_V18C_MS
         scale = BAYES_SCALE_V18B_MS if self.BAYES_V18B else BAYES_SCALE_MS
         cap = BAYES_LAT_MAX_V18B_MS if self.BAYES_V18B else BAYES_LAT_MAX_MS
         grid = np.arange(40.0, cap + 41.0, 2.0)
@@ -875,17 +1270,57 @@ class FlowTiming(InputTiming):
         self._planned_k = 0
         self._landing_chained = True
         self._chained_planned = None
+        self._promoted_time = t2
+
+    def pending_promoted(self) -> bool:
+        """v18.2 #1: the pending key is a promoted chained key (sent with or after the first key of a pair)."""
+        return bool(self._pending_dir is not None and self._landing_chained
+                    and getattr(self, "_promoted_time", None) is not None and self._pending_time == self._promoted_time)
 
     # ------------------------------------------------------------ item effects
-    def expect_speed(self, factor: float, now: float, duration_s: float) -> None:
-        """A speed item was taken: scale the tick at once (and back after ``duration_s``)."""
+    def expect_speed(self, factor: float, now: float, duration_s: float, head_on_item: Optional[bool] = None,
+                     picked_at: Optional[float] = None) -> None:
+        """A speed item was taken: scale the tick at once (and back after ``duration_s``).
+
+        v18.2 ``head_on_item``: whether the drawn head is already in the item cell (None: unknown).
+        v18.7 ``picked_at``: the vanish time of a pickup confirmed late (the effect runs from then)."""
+        self.speed_event_t = now
+        rv = getattr(self, "_speed_revert", None)
+        if SPEED_NO_STACK_V18I and rv is not None:
+            # v18.7: a boost is running: the game does not stack it; only the end moves
+            start = picked_at if picked_at is not None else now
+            self._speed_revert = (max(rv[0], start + duration_s), rv[1])
+            self._speed_start = max(getattr(self, "_speed_start", start) or start, start)   # v19.6
+            self._speed_end0 = self._speed_revert[0]
+            self.speed_extends = getattr(self, "speed_extends", 0) + 1
+            return
         if self._tick is None:
             self._tick = self.seed_tick_ms
+        t_old = self._tick
         self._tick = max(MIN_TICK_MS, min(MAX_TICK_MS, self._tick / factor))
         self._tick_event_t = now
         self._arr_samples.clear()
         self._arr_samples.extend([self._tick] * 2)
-        self._speed_revert = (now + duration_s, factor)
+        start = now
+        if self._arrival is not None and head_on_item is not None:
+            # the drawn arrival of the move into the item cell (the server's pickup tick)
+            a1 = self._arrival if head_on_item else self._arrival + t_old / 1000.0
+            if self.SPEED_ANCHOR_V18C and not head_on_item:
+                self._arrival += (t_old - self._tick) / 1000.0
+                self._arrival_parts = None
+                self.speed_anchor_shifts = getattr(self, "speed_anchor_shifts", 0) + 1
+            if self.SPEED_EXPIRY_V18C:
+                start = a1          # display time of the pickup's move: the drawn lag cancels against the expiry's
+        if picked_at is not None:
+            start = picked_at       # v18.7: a late-confirmed pickup: the effect runs from the vanish frame
+            self.speed_late_picks = getattr(self, "speed_late_picks", 0) + 1
+        if self.SPEED_GLIDE_V18C:
+            self._glide_mi = t_old
+        self._speed_revert = (start + duration_s, factor)
+        self._speed_end0 = start + duration_s
+        self._speed_start = start
+        self._speed_t_old = t_old
+        self._speed_nograde_until = now + SPEED_GRADE_TICKS * self._tick / 1000.0
 
     def expect_freeze(self, now: float, duration_s: float) -> None:
         """A freeze item was taken: the snake stops; forget phase and pending keys until it moves again."""
@@ -902,15 +1337,84 @@ class FlowTiming(InputTiming):
     def frozen(self, now: float) -> bool:
         return getattr(self, "_frozen_until", -1.0) > now
 
+    SPEED_DETECT_V196 = False       # class default off (the Snake controller turns it on: SPEED_END_DETECT_V196)
+
+    def _speed_end_detect(self, per: float, now: float) -> None:
+        """v19.6: a drawn single-cell interval at the slow tick, late in the boost: the boost is over (revert now)."""
+        rv = getattr(self, "_speed_revert", None)
+        st = getattr(self, "_speed_start", None)
+        if rv is None or st is None or self._tick is None or now - st < SPEED_DETECT_FROM_S:
+            self._speed_slow_n = 0
+            return
+        if getattr(self, "_tick_skip", 0) > 0 or getattr(self, "_jump_frame", False):
+            return                          # catch-up moves after a freeze
+        slow = self._tick * float(rv[1])
+        if not (SPEED_DETECT_FRAC * slow <= per <= SPEED_DETECT_MAX * slow):
+            self._speed_slow_n = 0
+            return
+        self._speed_slow_n = getattr(self, "_speed_slow_n", 0) + 1
+        if self._speed_slow_n >= SPEED_DETECT_N:
+            self._speed_slow_n = 0
+            self._speed_revert = (now, rv[1])
+            self.speed_end_detected = getattr(self, "speed_end_detected", 0) + 1
+            self._effects_tick(now)
+
+    SPEED_HOLD_V198 = False         # class default off (the Snake controller turns it on: SPEED_END_HOLD_V198)
+
+    def _v198_boost_seen(self, now: float, rv) -> bool:
+        """v19.8: the drawn cells still come at the boosted tick (see SPEED_HOLD_V198)."""
+        end0 = getattr(self, "_speed_end0", None)
+        if end0 is None or now > end0 + SPEED_HOLD_MAX_S or self._tick is None or not rv[1]:
+            return False
+        slow = self._tick * float(rv[1])
+        pers = list(getattr(self, "_v198_pers", None) or ())[-SPEED_HOLD_N:]
+        if len(pers) < SPEED_HOLD_N or now - pers[-1][0] > SPEED_HOLD_RECENT_T * slow / 1000.0:
+            return False
+        # the mean of the last intervals: the drawn cells jitter in long / short pairs (064836: 143 + 61 ms at 536.34)
+        return (all(p >= MIN_TICK_MS for _, p in pers)
+                and sum(p for _, p in pers) / len(pers) <= SPEED_HOLD_FAST_FRAC * slow)
+
     def _effects_tick(self, now: float) -> None:
         rv = getattr(self, "_speed_revert", None)
+        if (rv is not None and now >= rv[0] and self.SPEED_HOLD_V198 and now - rv[0] < SPEED_HOLD_MAX_S + 0.5
+                and self._v198_boost_seen(now, rv)):
+            if getattr(self, "_v198_held", None) != rv:
+                self._v198_held = rv
+                self.speed_end_holds = getattr(self, "speed_end_holds", 0) + 1
+            return
         if rv is not None and now >= rv[0]:
             self._speed_revert = None
             self._tick_event_t = now
+            self.speed_event_t = now
             if self._tick is not None:
+                t_fast = self._tick
                 self._tick = max(MIN_TICK_MS, min(MAX_TICK_MS, self._tick * rv[1]))
                 self._arr_samples.clear()
-                self._arr_samples.extend([self._tick] * 2)
+                nominal = (LEVEL_NOMINAL_TICK_MS.get(int(self.level or 0))
+                           if BOOST_END_NOMINAL_V18I and getattr(self, "_level_seen", False) else None)
+                if nominal is not None:
+                    # v18.7: the level's server tick, held by a full window against the distorted samples after it
+                    self._tick = float(nominal)
+                    self._arr_samples.extend([self._tick] * max(2, self._arr_samples.maxlen or 2))
+                    self.boost_end_nominal = getattr(self, "boost_end_nominal", 0) + 1
+                else:
+                    self._arr_samples.extend([self._tick] * 2)
+                if self.SPEED_EXPIRY_V18C and self._arrival is not None and self._arrival < rv[0]:
+                    # the tick in flight at the expiry was scheduled fast: the next arrival is still T_fast away
+                    self._arrival += (t_fast - self._tick) / 1000.0
+                    self._arrival_parts = None
+                    self.speed_expiry_shifts = getattr(self, "speed_expiry_shifts", 0) + 1
+                if self.SPEED_GLIDE_V18C:
+                    self._glide_mi = t_fast
+                self._speed_nograde_until = now + SPEED_GRADE_TICKS * self._tick / 1000.0
+
+    def _lead_T(self) -> float:
+        """The tick the lead clamps use: v18.2 SPEED_LEAD_V18C, the un-boosted tick while the lightning runs."""
+        T = self.tick_ms or self.seed_tick_ms
+        rv = getattr(self, "_speed_revert", None)
+        if self.SPEED_LEAD_V18C and rv is not None and T:
+            return T * rv[1]
+        return T
 
     def note_lost(self) -> None:
         """A turn that was never acknowledged (dropped or not delivered): forget it, keep learning."""
@@ -918,6 +1422,10 @@ class FlowTiming(InputTiming):
         self.clear_pending()
         self._chain = None
         self._planned = self._planned_k = None
+        if self.CHAIN_ACK_V18C:
+            # v18.2 #1: the next key is a first key again (it was graded as a chained one after a lost chain)
+            self._landing_chained = False
+            self._promoted_time = None
 
     # --------------------------------------------------------------- lead
     def prepare(self, now: float) -> int:
@@ -936,13 +1444,15 @@ class FlowTiming(InputTiming):
             self.last_slack_ms = None
             self.last_horizon = max(0, min(self.max_horizon, math.floor((L + GLIDE_STRAIGHT * T) / T)))
             return self.last_horizon
-        a0 = self._arrival
+        a0 = self.phase_arrival() if self.PHASE_FIT_V18I else self._arrival
+        self._post_base = None
         if self.LEAD_AIM_V18:
             # v18a (A5): the first snapshot the key reaches with at least the minimum lead
             dl = self._delta_ms / 1000.0
             xlo = self.lead_min_ms() / 1000.0
             j = max(1, math.ceil((now + dl + xlo - a0) / T - 1e-9))
             self.last_lead_ms = (a0 + j * T - now - dl) * 1000.0
+            self._post_base = a0 + j * T
             self.last_slack_ms = (a0 + j * T - (now + L)) * 1000.0
             self.last_horizon = max(0, min(self.max_horizon, j - 1))
             return self.last_horizon
@@ -965,7 +1475,8 @@ class FlowTiming(InputTiming):
     def horizon(self) -> int:
         return self.last_horizon
 
-    def should_wait(self, now: float, wall_ahead: bool = False, early_fatal: bool = False) -> bool:
+    def should_wait(self, now: float, wall_ahead: bool = False, early_fatal: bool = False,
+                    late_fatal: bool = False) -> bool:
         """True if sending one frame later lands on the same cell nearer the middle of its window.
 
         ``wall_ahead``: going straight past the turn cell is fatal, so a late landing kills while an
@@ -975,7 +1486,13 @@ class FlowTiming(InputTiming):
         if self.LEAD_AIM_V18 and self.last_lead_ms is not None:
             T = self.tick_ms or self.seed_tick_ms
             x, dt = self.last_lead_ms, self.frame_ms
-            target = self.lead_target_ms(wall_ahead, early_fatal)
+            target = self.lead_target_ms(wall_ahead, early_fatal, late_fatal)
+            if self.PRECISE_POST_V18I:
+                # v18.7: wait while the next frame can still post on time; this frame posts at the target instant
+                wait = x - PRECISE_FRAME_MULT * dt >= target
+                self._post_target = target
+                self._post_frame = None if wait else now
+                return wait
             return x - dt >= self.lead_min_ms() and x > target + 0.5 * dt
         if s is None:
             # v4: the phase is unknown (new controller, after a freeze): the next cell change gives it
@@ -999,7 +1516,11 @@ class FlowTiming(InputTiming):
         if self.LEAD_FIXED_V18B:
             # a fixed 180 ms (a lower learned L no longer shortens it); a slow pipeline (L + 45 > 180) still lengthens
             # it: with the fixed lead alone the flow game model at 140-180 ms latency hit the wall in 3 of 4 seeds
-            x = min(LEAD_OPEN_V18B_MS, T + LEAD_OPEN_OVER_T_MS)
+            base = LEAD_OPEN_V18B_MS
+            if (self.LEAD_LEVEL_V18I and getattr(self, "_level_seen", False) and self._speed_revert_none()
+                    and int(self.level or 0) in LEAD_OPEN_LEVEL_MS):
+                base = LEAD_OPEN_LEVEL_MS[int(self.level)]      # v18.7: the per-level window centre
+            x = min(base, T + LEAD_OPEN_OVER_T_MS)
             if self.LAT_BAYES_V18:
                 x = max(x, self.latency_ms + LEAD_OVER_LAT_MS)
             return x
@@ -1008,23 +1529,31 @@ class FlowTiming(InputTiming):
             x = max(x, self.latency_ms + LEAD_OVER_LAT_MS)      # a slow input pipeline (learned, no drift)
         return x
 
+    def _speed_revert_none(self) -> bool:
+        return getattr(self, "_speed_revert", None) is None
+
     def lead_min_ms(self) -> float:
         """v18a (A5): the smallest lead a timed key is sent with (else it is planned for the next cell)."""
-        T = self.tick_ms or self.seed_tick_ms
-        x = min(LEAD_MIN_MS, self.lead_open_ms() - 25.0)
+        T = self._lead_T()
+        x = min(LEAD_MIN_V18C_MS if self.LEAD_MIN_V18C else LEAD_MIN_MS, self.lead_open_ms() - 25.0)
         if self.LAT_BAYES_V18:
             x = max(x, self.latency_ms + LEAD_MIN_OVER_LAT_MS)
-        x = min(x, 0.95 * T)
+        x = min(x, 0.95 * T)            # v18.2 SPEED_LEAD_V18C: T is the un-boosted tick while the lightning runs
         if self.BAYES_V18B:
             x = max(x, self.latency_ms + LEAD_MIN_OVER_LAT_MS)     # never below the bot's own L + 15
         return x
 
-    def lead_target_ms(self, wall_ahead: bool = False, early_fatal: bool = False) -> float:
+    def lead_target_ms(self, wall_ahead: bool = False, early_fatal: bool = False, late_fatal: bool = False) -> float:
         T = self.tick_ms or self.seed_tick_ms
         if wall_ahead:
             target = T - LEAD_WALL_UNDER_T_MS
         elif early_fatal:
             target = LEAD_EARLY_FATAL_MS
+        elif late_fatal:
+            # v19.6: earlier than the open aim, not so early that a fast key lands a cell early
+            target = min(self.lead_open_ms() + LEAD_LATE_FATAL_EXTRA_MS,
+                         T + (self.latency_ms or 0.0) - LATE_FATAL_EARLY_MS)
+            target = max(target, self.lead_open_ms())
         else:
             target = self.lead_open_ms()
         return max(target, self.lead_min_ms())
@@ -1041,12 +1570,15 @@ class FlowTiming(InputTiming):
 
     def _note_key(self, direction: Direction, now: float, h: int) -> None:
         """v18a: the send delay (frame -> key), the key's lead, and whether it is the first key of its turn."""
-        if self._obs_times:
+        held = (self.PRECISE_POST_V18I and self._obs_times and self._post_frame == self._obs_times[-1]
+                and self._post_base is not None)
+        if self._obs_times and not held:    # v18.7: a key held to its instant says nothing about the send delay
             dms = (now - self._obs_times[-1]) * 1000.0
             if 0.0 <= dms <= 150.0:
                 self._delta_ms = 0.8 * self._delta_ms + 0.2 * dms
         T = (self.tick_ms or self.seed_tick_ms) / 1000.0
-        self._key_x = (self._arrival + (h + 1) * T - now) * 1000.0 if self._arrival is not None else None
+        a0 = self.phase_arrival() if self.PHASE_FIT_V18I else self._arrival     # v18.7: the anchor the key used
+        self._key_x = (a0 + (h + 1) * T - now) * 1000.0 if a0 is not None else None
         lk = self._last_key
         # a key repeating the previous one that never landed (lost, timed out, dropped) is not a first key
         self._key_first = not (lk is not None and lk[0] == direction and now - lk[1] < 1.5)
@@ -1060,6 +1592,8 @@ class FlowTiming(InputTiming):
         if self.ACK_TIMEOUT_V16:
             k = self._planned_k if self._planned_k is not None else self.last_horizon
             limit = min(limit, max(0.3, self.latency_ms / 1000.0 + (k + 1.5) * T))
+        if self.CHAIN_ACK_V18C and self.pending_promoted():
+            limit = max(limit, self.latency_ms / 1000.0 + CHAIN_ACK_TICKS * T)     # v18.2 #1
         if self.STALL_V16D and self.stall_active:
             return False                                # the game is not moving: nothing can be acknowledged
         if self.unreliable(now):
@@ -1076,6 +1610,11 @@ class FlowTiming(InputTiming):
             return False
         if self.CHAIN_GAP_V18:
             min_gap_s = 0.0
+            if self.CHAIN_MIN_GAP_V18D:
+                # v18.3: tap releases the held first key; at the 30 ms loop a next-frame chained key would cut its
+                # 70 ms hold to ~30 ms (< 2 game frames: the game polls isDown once per animation frame). v18.2 had
+                # one 57 ms loop period here
+                min_gap_s = CHAIN_MIN_GAP_S
         return (self._pending_dir is not None and self._chain is None and self._planned is not None
                 and self.latency_ms < T and now - (self._pending_time or now) >= min_gap_s)
 
@@ -1174,10 +1713,24 @@ class FlowTiming(InputTiming):
             return
         if self._tick is None and self._latency is None:
             return
-        row = {"tick_ms": round(self.tick_ms or self.seed_tick_ms, 1),
+        raw = self._tick if self._tick is not None else self.tick_ms     # v18.5: the learner's own value (no band)
+        row = {"tick_ms": round(raw or self.seed_tick_ms, 1),
                "latency_ms": round(self.latency_ms, 1),
                "turns": len(self._lat_hi), "updated": time.strftime("%Y-%m-%dT%H:%M:%S")}
-        if self.TICK_SEED_V18B and getattr(self, "_speed_revert", None) is not None:
+        if self.TICK_TABLE_V18C:
+            # v18.2 #5: only the median of this level's steady samples is saved, else the stored tick stays
+            st = getattr(self, "_steady_ticks", None) or []
+            if len(st) >= STEADY_MIN_SAMPLES:
+                med = sanitise_seed_tick(self.level, statistics.median(st), v18c=True)
+                row["tick_ms"] = round(med, 1) if med is not None else row["tick_ms"]
+            else:
+                old = self.store.load(self.board_key) if self.store is not None else {}
+                old_tick = sanitise_seed_tick(self.level, old.get("tick_ms"), v18c=True) if isinstance(old, dict) else None
+                if old_tick is None:
+                    row.pop("tick_ms")
+                else:
+                    row["tick_ms"] = round(old_tick, 1)
+        elif self.TICK_SEED_V18B and getattr(self, "_speed_revert", None) is not None:
             # v18.1 T2: the lightning tick is not this level's tick: keep the stored one (or none)
             old = self.store.load(self.board_key) if self.store is not None else {}
             old_tick = sanitise_seed_tick(self.level, old.get("tick_ms")) if isinstance(old, dict) else None

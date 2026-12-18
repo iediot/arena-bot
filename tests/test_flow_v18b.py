@@ -5,6 +5,9 @@ switch off.
 import os
 import sys
 import unittest
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from v18_pin import v18_strategy  # noqa: E402  (v19)
 from types import SimpleNamespace as NS
 
 os.environ.setdefault("ARENA_FLOW_TIMING_STORE", "0")
@@ -150,8 +153,14 @@ class HelmetBorderController(unittest.TestCase):
 
 # --------------------------------------------------------------------------- 2. the neutral helmet
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class NeutralHelmet(unittest.TestCase):
     """v15-v17 user order: the helmet is run over, never targeted; the wrap is still understood."""
+
+    def setUp(self):
+        # v18.2 (user 2026-12-11) takes the helmet again (test_flow_v18c): the v18.1 behaviour is pinned here
+        switch(self, flow_core, "HELMET_TARGET_V18C", False)
+        switch(self, flow_items, "HELMET_TARGET_V18C", False)
 
     def _targets(self, items, score=100000, length=3):
         core = FlowCore()
@@ -206,6 +215,7 @@ class NeutralHelmet(unittest.TestCase):
 
 # --------------------------------------------------------------------------- 3. C1 frozen-display fixes
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class FrozenFixes(unittest.TestCase):
 
     # 3a: items are not walls
@@ -270,8 +280,12 @@ class FrozenFixes(unittest.TestCase):
         return keys
 
     def test_no_early_last_free_cell_key(self):
-        # 3b alone (the planned UP toward the food goes out during the freeze, as in v18)
+        switch(self, Controller, "FLOW_LANDED_HEADING_V18D", False)   # v18.3: legacy freeze pattern (old forecast heading)
+        # 3b alone (the planned UP toward the food goes out during the freeze, as in v18). v18.2: the server runs at
+        # full speed in this freeze (the v18.1 virtual head) and the second key is the point (one-key-per-freeze off)
         switch(self, Controller, "FLOW_FROZEN_ESCAPE_ONLY_V18B", False)
+        switch(self, Controller, "FLOW_VH_SPEED_V18C", 1.0)
+        switch(self, Controller, "FLOW_FROZEN_ONE_KEY_V18C", False)
         keys = self._long_freeze()
         self.assertEqual([k[1] for k in keys], [D.UP, D.RIGHT], keys)
         # the RIGHT goes out at the top wall cell, not ~4 cells early
@@ -327,6 +341,7 @@ class FrozenFixes(unittest.TestCase):
         self.assertIn("last real head", out[0][1])
 
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class FatalOverdue(unittest.TestCase):
     """3d (live 202034): facing the wall with a key in flight that would turn here but is overdue (replaced at the
     server by a later key): the turn goes out again now instead of waiting for its acknowledgement."""
@@ -344,6 +359,7 @@ class FatalOverdue(unittest.TestCase):
         return c._flow_v2_decide(st, 10.0, True)
 
     def test_overdue_key_sent_again(self):
+        switch(self, Controller, "FLOW_FATAL_FIRST_V18C", False)    # v18.2 3b re-sends it first (test_flow_v18c)
         dec = self._dec(0.45)
         self.assertIsNotNone(dec.plan, dec.reason)
         self.assertIn(dec.plan.direction, (D.UP, D.DOWN))
@@ -464,11 +480,13 @@ class TimingFollowUps(unittest.TestCase):
         self.assertAlmostEqual(tm2._tick, 142.5)                        # v18: the transient became the tick
 
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class FrozenEscapeOnly(unittest.TestCase):
     """Follow-up 4: while the display is frozen, a planned turn waits; escape keys still go out."""
 
     def test_planned_key_held(self):
         import test_flow_v18_integration as I
+        switch(self, Controller, "FLOW_FROZEN_POCKET_V18D", False)      # v18.3 (C3): the UP 2 cells from the wall goes
         c, flags, reasons, keys = I.run_then_freeze()
         self.assertTrue(any("escape keys only" in r for r in reasons), reasons)
         self.assertNotIn(D.UP, keys)
@@ -477,6 +495,11 @@ class FrozenEscapeOnly(unittest.TestCase):
         self.assertIn(D.UP, keys)
 
     def test_escape_still_sent(self):
+        # v18.2 (1c): the route's planned UP at the wall cell is the escape and goes out as a wall-timed turn
+        switch(self, Controller, "FLOW_FROZEN_POCKET_V18D", False)      # v18.3 (C3) sends it earlier (pocket-timed)
+        keys = FrozenFixes()._long_freeze(60)
+        self.assertTrue(keys and "wall-timed turn" in keys[0][3] and keys[0][1] == D.UP, keys)
+        switch(self, Controller, "FLOW_FROZEN_WALL_TURN_V18C", False)
         keys = FrozenFixes()._long_freeze(60)
         self.assertTrue(keys and "fatal cell" in keys[0][3], keys)
 

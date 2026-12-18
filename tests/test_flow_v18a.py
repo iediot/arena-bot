@@ -253,6 +253,8 @@ class FrozenDisplay(unittest.TestCase):
         # v18 behaviour; with FLOW_FROZEN_FIX_V18B (3b) an early "last free cell" key is held ("No safe" frame
         # without a key): test_flow_v18b.FrozenFixes
         switch(self, Controller, "FLOW_FROZEN_FIX_V18B", False)
+        # v19.3 (FREEZE_NO_DEADRECKON_V193) sends no dead-reckoned key while frozen: test_flow_v193
+        switch(self, Controller, "FREEZE_NO_DEADRECKON_V193", False)
         c, decs, sent = self._run()
         self.assertTrue(sent, decs)
         self.assertIn(sent[0][1], (D.UP, D.DOWN))

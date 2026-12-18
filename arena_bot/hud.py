@@ -23,8 +23,21 @@ from typing import Any
 import numpy as np
 
 _LIVES = re.compile(r"vie\w{0,3}\W{0,3}(\d{1,2})\b")
-_SCORE = re.compile(r"scor\w?\W{0,3}(\d{1,7})\b")
+# v18d: up to 9 digits (``\d{1,7}\b`` matched no 8-digit score; Flow score.md §3.1, same pattern here). A Maze score
+# never reaches 8 digits, so Maze reads are unchanged. HUD_9DIGITS_V18D False: the v18c pattern.
+HUD_9DIGITS_V18D = True
+_SCORE_V18C = re.compile(r"scor\w?\W{0,3}(\d{1,7})\b")
+_SCORE_V18D = re.compile(r"scor\w?\W{0,3}(\d{1,9})\b")
+_SCORE = _SCORE_V18D
 _TIME = re.compile(r"timp\W{0,3}(\d{1,3})\b")
+# v18.5: a level clock that runs up (a new level) is accepted on the
+# second reading when that reading agrees with a countdown from the first (v2 = v1 - elapsed, within
+# CLOCK_COUNTDOWN_TOL_S). The old rule asked for two EQUAL readings, which a 1 Hz read of a 1 s countdown never gives:
+# live v18.3 had the planner's clock in 13 % of the reads in a level's last 10 s. A single misread up-jump is still
+# rejected (the next reading does not count down from it). Used only where the reader enables it
+# (``HudReader.countdown_confirm``: the Flow reader); the Maze reader keeps the equal-readings rule.
+CLOCK_COUNTDOWN_V18G = True
+CLOCK_COUNTDOWN_TOL_S = 1.5
 
 #: HUD strip margin left and right of the board, in cell pitches (the lives pill sticks out on the left).
 HUD_SIDE_PITCHES = 1.5
@@ -73,7 +86,7 @@ def parse_hud(boxes: Any) -> dict[str, int]:
     m = _LIVES.search(line)
     if m and 0 <= int(m.group(1)) <= 9:
         out["lives"] = int(m.group(1))
-    m = _SCORE.search(line)
+    m = (_SCORE_V18D if HUD_9DIGITS_V18D else _SCORE_V18C).search(line)
     if m:
         out["score"] = int(m.group(1))
     m = _TIME.search(line)
@@ -173,6 +186,10 @@ class HudReader:
         self._thread = None
         self.disabled = False
 
+    #: v18.5 (CLOCK_COUNTDOWN_V18G): confirm a run-up of the clock by a countdown-consistent second reading. Off here
+    #: (the Maze reader is unchanged); FlowHudReader turns it on.
+    countdown_confirm = False
+
     # ---------------------------------------------------------------- hot path
     def offer(self, frame: Any, geo: Any, now: float | None = None) -> bool:
         """Maybe queue one HUD strip of ``frame``; never blocks on OCR. True if a strip was taken."""
@@ -270,7 +287,8 @@ class HudReader:
     def ingest(self, got: dict[str, int], ts: float) -> None:
         """Validate one parsed reading taken at ``ts``. Lives: a first value is taken at once; a change needs
         two consecutive equal readings (one OCR slip never flips the risk budget). Timer: must not run up
-        by more than 2 s within a level (a jump up = new level, accepted on the second reading)."""
+        by more than 2 s within a level (a jump up = new level, accepted on the second reading: an equal one, or
+        with ``countdown_confirm`` and CLOCK_COUNTDOWN_V18G one that counts down from it)."""
         with self._lock:
             self.last_raw = dict(got)
             if "lives" in got:
@@ -287,7 +305,12 @@ class HudReader:
                 v = got["time_left"]
                 if self._time is not None:
                     expect = self._time[0] - max(0.0, ts - self._time[1])
-                    if v > expect + 2.0 and getattr(self, "_time_up", None) != v:
+                    if CLOCK_COUNTDOWN_V18G and self.countdown_confirm:
+                        if v > expect + 2.0 and not self._countdown_ok(v, ts):
+                            self._time_up = (v, ts)     # wait for a reading that counts down from it
+                        else:
+                            self._time, self._time_up = (float(v), ts), None
+                    elif v > expect + 2.0 and getattr(self, "_time_up", None) != v:
                         self._time_up = v               # wait for confirmation
                     else:
                         self._time, self._time_up = (float(v), ts), None
@@ -295,3 +318,15 @@ class HudReader:
                     self._time = (float(v), ts)
             if "score" in got:
                 self._score = (got["score"], ts)
+
+    def _countdown_ok(self, v: int, ts: float) -> bool:
+        """v18.5: ``v`` read at ``ts`` confirms the waiting run-up reading (v1, ts1): equal to it, or within
+        CLOCK_COUNTDOWN_TOL_S of v1 counted down by the time between the two readings. Caller holds the lock."""
+        cand = getattr(self, "_time_up", None)
+        if not isinstance(cand, tuple):
+            return False
+        v1, ts1 = cand
+        if v == v1:
+            return True
+        dt = ts - ts1
+        return 0.0 < dt and abs(v - (v1 - dt)) <= CLOCK_COUNTDOWN_TOL_S

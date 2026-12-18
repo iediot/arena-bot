@@ -57,6 +57,8 @@ SLOW_CALL_S = 0.3         # external calls slower than this are named in the nex
 AFTER_S = 1.0         # aftermath kept after an event before the ring is flushed
 SNAP_MIN_GAP_S = 1.0  # at most one flush per this interval (events inside it share the flush)
 MAX_FLUSHES = 250     # per game
+CLIP_PNG = True       # v19.5m2: one full-resolution PNG of the capture region on a "board is clipped" rejection
+                      # (at most one per level and game; Maze only), written as clip_L<level>_<t>.png in the game dir
 FULL_DOTS_EVERY = 100 # full dot list at least every N ticks (diffs in between)
 MAX_GAME_MB = 800     # frames/events stop beyond this
 MAX_SHOTS_MB = 500    # screenshot stream stops beyond this
@@ -251,8 +253,14 @@ class _Writer(threading.Thread):
                 f = self.files["shots"] = open(os.path.join(self.dir, "shots.jsonl"), "a", buffering=1 << 14)
             f.write(json.dumps({"t": t, "f": name, "hw": [int(img.shape[0]), int(img.shape[1])]}) + "\n")
         elif kind == "json":
+            # v19.5m2: encode first, then write (same bytes as json.dump): an unencodable value can no longer leave
+            # a truncated file behind
+            text = json.dumps(item[2], indent=1, default=str)
             with open(os.path.join(self.dir, item[1]), "w") as fh:
-                json.dump(item[2], fh, indent=1, default=str)
+                fh.write(text)
+        elif kind == "png":
+            from PIL import Image
+            Image.fromarray(item[2]).save(os.path.join(self.dir, item[1]), compress_level=1)
 
 
 class Recorder:
@@ -323,6 +331,7 @@ class Recorder:
         self.ticks = 0
         self.keys = 0
         self.last_key = None        # (t, dir)
+        self.clip_png_levels = set()    # v19.5m2: levels that already have their clip_L*.png
 
     def rel(self, t=None):
         return round((self.now if t is None else t) - (self.t0 or 0.0), 3)
@@ -582,6 +591,11 @@ class Recorder:
                                        and not callable(getattr(v14, k))}
                 meta["planner_cfg"]["speed_table"] = {f"{a}x{b}": v for (a, b), v in
                                                       dict(v14.speed_table).items()}
+                for k, v in list(meta["planner_cfg"].items()):
+                    # v19.5m2: json refuses tuple keys (level_index {(21, 15): 1.5, ...} cut meta.json off at
+                    # "level_index": {, so prune_root read Maze games as "other"): (a, b) -> "axb", like speed_table
+                    if isinstance(v, dict) and any(not isinstance(kk, str) for kk in v):
+                        meta["planner_cfg"][k] = {_json_key(kk): vv for kk, vv in v.items()}
             meta["planner"] = type(planner).__name__
             meta["controller_planner"] = getattr(type(ctl), "MAZE_PLANNER", None)
         except Exception:
@@ -595,6 +609,20 @@ class Recorder:
         if len(self.last_slow_tag) < 60:
             self.last_slow_tag += ev + ","
         self.writer.q.put(("events", kw))
+
+    def _clip_png(self, observation, decision, frame):
+        """v19.5m2: on a "Maze board is clipped" rejection, one full-resolution PNG of the capture region per level
+        (the 4x-downsampled shot stream cannot show which squares made the lattice too wide)."""
+        reason = next((r for r in (getattr(observation, "reason", None), getattr(decision, "reason", None))
+                       if isinstance(r, str) and "board is clipped" in r), None)
+        if reason is None or self.level in self.clip_png_levels:
+            return
+        self.clip_png_levels.add(self.level)
+        img = frame[:, :, :3].copy()
+        name = f"clip_L{self.level}_{self.rel():08.2f}.png"
+        self.writer.q.put(("png", name, img))
+        self.event("clip_png", file=name, level=self.level, hw=[int(img.shape[0]), int(img.shape[1])],
+                   reason=reason[:160])
 
     def _emit_frame(self, rec):
         self.writer.q.put(("frames", rec))
@@ -628,7 +656,26 @@ class Recorder:
                    max_ms=round(self.cost_max * 1000, 3), hist_ms=dict(zip(("<.25", "<.5", "<1", ">=1"),
                                                                          self.cost_hist)),
                    errors=self.errors, last_error=self.last_error, flushes=self.flushes, slow=self.slow[-10:],
-                   ctl=self._ctl_counts())
+                   ctl=self._ctl_counts(), **self._maze_vis())
+
+    def _maze_vis(self):
+        """v19.5m3 fix C: Maze tracker counters for rec_stats ({} for every other game, so Snake's event is unchanged):
+        L5 known-grid snaps (iqos_maze._snap_known_grid) and the last one, "clipped" rejections, and fix A's icon-blink
+        wall holds."""
+        c = getattr(self, "_last_ctl", None)
+        c = getattr(c, "active", c)
+        if c is None or getattr(c, "kind", None) != "maze":
+            return {}
+        tr = getattr(c, "tracker", None)
+        if tr is None:
+            return {}
+        try:
+            return {"vis": dict(grid_snaps=int(getattr(tr, "grid_snaps", 0) or 0),
+                                last_grid_snap=getattr(tr, "last_grid_snap", None),
+                                clip_rejects=int(getattr(tr, "clip_rejects", 0) or 0),
+                                icon_wall_holds=int(getattr(tr, "icon_wall_holds", 0) or 0))}
+        except Exception:
+            return {}
 
     def _ctl_counts(self):
         """Turn-key diagnostics of the last controller seen (pre-send rejections, misses, repeats)."""
@@ -711,6 +758,8 @@ class Recorder:
                 self.paused = True
                 self.no_state_since = mono
                 self.event("pause", reason=(getattr(decision, "reason", "") or "")[:160])
+            if CLIP_PNG and frame is not None:
+                self._clip_png(observation, decision, frame)
             return
         if self.paused:
             self.paused = False
@@ -1003,6 +1052,13 @@ class Recorder:
             g, s = sizes.pop(0)
             shutil.rmtree(os.path.join(self.root, g), ignore_errors=True)
             total -= s
+
+
+def _json_key(k):
+    """A JSON object key for a planner_cfg dict key: (a, b) -> "axb" (the speed_table form), else str(k)."""
+    if isinstance(k, tuple) and len(k) == 2:
+        return f"{k[0]}x{k[1]}"
+    return k if isinstance(k, str) else str(k)
 
 
 def _game_size(path):

@@ -16,7 +16,15 @@ from typing import Any
 from .hud import HudReader, _norm
 
 _TIME_LEFT = re.compile(r"timp\W{0,3}(?:ramas)?\W{0,3}(\d{1,3})\s*s?\b")
-_SCORE = re.compile(r"scor\w?\W{0,3}(\d{1,7})\b")
+# v18d (score.md §3.1): the 10th triple takes the score past 10M; ``\d{1,7}\b`` cannot match 8 digits, so every read
+# above 9,999,999 had no score (live 111541, 113129, 114029). The HUD draws the score as plain digits (9709340 read
+# fine in 092254); strict thousands groups ("12,345,678" / "12.345.678") are read as one number too, and a digit run
+# that continues after a separator in any other way ("12,34", 10+ digits) is no score.
+# HUD_9DIGITS_V18D False: the v18c pattern.
+HUD_9DIGITS_V18D = True
+_SCORE_V18C = re.compile(r"scor\w?\W{0,3}(\d{1,7})\b")
+_SCORE_V18D = re.compile(r"scor\w?\W{0,3}(\d{1,3}(?:[,.]\d{3}){1,2}(?![\d,.]*\d)|\d{1,9}(?![,.]\d))\b")
+_SCORE = _SCORE_V18D
 _LEVEL = re.compile(r"nivel\w?\W{0,3}(\d{1,2})\b")
 _COMBO = re.compile(r"combo\W{0,3}x?\s?(\d{1,2})\b")
 
@@ -37,9 +45,9 @@ def parse_flow_hud(boxes: Any) -> dict[str, int]:
     m = _TIME_LEFT.search(line)
     if m and 0 <= int(m.group(1)) <= 900:
         out["time_left"] = int(m.group(1))
-    m = _SCORE.search(line)
+    m = (_SCORE_V18D if HUD_9DIGITS_V18D else _SCORE_V18C).search(line)
     if m:
-        out["score"] = int(m.group(1))
+        out["score"] = int(re.sub(r"[,.]", "", m.group(1)))
     m = _LEVEL.search(line)
     if m:
         out["level"] = int(m.group(1))
@@ -65,6 +73,9 @@ def strip_roi(board_roi) -> tuple[int, int, int, int] | None:
 
 class FlowHudReader(HudReader):
     """HudReader with the Flow parser; the strip is captured by :meth:`poll` instead of cut from the frame."""
+
+    #: v18.5 (hud.CLOCK_COUNTDOWN_V18G): a new level's clock is confirmed by a second reading that counts down from it
+    countdown_confirm = True
 
     def __init__(self, *a, **k) -> None:
         super().__init__(*a, **k)

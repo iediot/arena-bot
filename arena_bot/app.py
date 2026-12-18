@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QLabel,QPushButt
 from .lab import LocalGame
 from .profile import Profile, apply_maze_platform_flags, maze_platform_flags
 from .controller import Controller
-from .dispatch import should_send,cadence_ok,defer_command,flow_tap
+from .dispatch import should_send,cadence_ok,defer_command,flow_tap,hold_until
 from .vision import VisionConfig, VisionTracker
 from .native import (InvalidPointError, InvalidROIError, NativeError, NativePermissionError,
                      NativeUnavailableError)
@@ -528,11 +528,22 @@ class DesktopWorker(QThread):
     CAPTURE_DEADLINE_S=0.25           # ... this long (live: one CGWindowListCreateImage call hung 30 s)
     CAPTURE_DEADLINE_BACKENDS=('macos',)  # only the Quartz capture is wrapped; Windows/Linux capture directly
     TRANSIENT_POLL_S=0.5              # poll interval (<= 2 Hz) while paused on a transient screen error
+    # v18d perf, Snake runs only (Maze unchanged):
+    FAST_OS_CHECKS_V18D=True          # DesktopIO.fast_checks: cached TCC grants, one focus check per key (native.py)
+    HUD_AFTER_KEY_V18D=True           # the 1 Hz HUD strip capture runs after the key, not between frame and key
+    PRECISE_POST_V18I=True            # v18.7: a timed Snake key is held to its Decision.post_at (Maze never has one)
+    WORKER_PRIORITY_V18D=True         # worker thread QoS USER_INTERACTIVE + sys.setswitchinterval(below)
+    WORKER_SWITCH_INTERVAL_S=0.001    # GIL hand-off interval while a Snake run is active (restored at the end)
     stopped=Signal(str)
     COUNTDOWN_S=3
-    def __init__(self,profile,kind,send_keys,display=True,auto=False,countdown_s=None):
+    def __init__(self,profile,kind,send_keys,display=True,auto=False,countdown_s=None,source='vision',
+                 transport='extension'):
         super().__init__()
         self.profile,self.kind,self.send_keys=profile,kind,send_keys
+        # direct-v1: 'script' reads the game's WebSocket (arena_bot/direct) instead of the screen; Snake only
+        from .appinfo import effective_source
+        self.source=effective_source(source,kind)
+        self.transport=transport
         # v15 Auto mode: the worker plays ``kind``; when the other game is clearly open (game_detect.AutoGame, only
         # while this game's recogniser has no board) it stops with ``switch_to`` set and the window restarts it
         # with that game's preset.
@@ -551,6 +562,8 @@ class DesktopWorker(QThread):
         self.published=0              # items produced by the loop
         self.signals=0                # update_frame emissions (wake-ups when threaded)
         self.loops=0                  # captured frames processed
+        self.precise_holds=0          # v18.7: timed Snake keys held to their exact instant
+        self.precise_hold_s=0.0
         self.window_relocations=0     # Chrome window moves/resizes followed
         self.transient_errors=0       # transient screen errors waited out (continuous only)
         self.transient_pauses=0       # distinct transient pause episodes
@@ -626,11 +639,29 @@ class DesktopWorker(QThread):
                 return True,changed
         return False,False
     def run(self):
+        if self.source=='script':
+            return self._run_script()
         io=None
         reason='Stopped'
         activity=None
+        prev_switch=None
         try:
+            if self.kind=='flow' and self.WORKER_PRIORITY_V18D:
+                # v18d (B3): this thread at QoS USER_INTERACTIVE (no-op off macOS / on failure) and 1 ms GIL
+                # hand-offs between the worker, capture, recorder and HUD threads
+                from .native import set_thread_qos_interactive
+                set_thread_qos_interactive()
+                try:
+                    prev_switch=sys.getswitchinterval()
+                    sys.setswitchinterval(self.WORKER_SWITCH_INTERVAL_S)
+                except Exception:
+                    prev_switch=None
             io=DesktopIO()
+            if self.kind=='flow' and self.FAST_OS_CHECKS_V18D:
+                try:
+                    io.fast_checks=True       # v18d (B1/B2)
+                except Exception:
+                    pass
             restart=None
             if self.profile.engine in ('iqos-flow','iqos-maze'):
                 from .restart import RestartAutomation
@@ -706,12 +737,20 @@ class DesktopWorker(QThread):
                         from .platform.ocr import default_text_reader
                         reader=restart.reader=default_text_reader()
                     return look_window(io,front_target_window(io),reader)
+            # v18c: the site's error page ("Oops · Reîncarcă pagina") replaced the game (live 20261210T231854180Z:
+            # the bot waited on it 8.4 h). site_error.SiteErrorMonitor confirms it over ~2 s without a board.
+            from . import site_error
+            site_watch=(site_error.SiteErrorMonitor() if continuous and site_error.SITE_ERROR_PAGE_V18C
+                        and self.kind in site_error.SITE_ERROR_GAMES else None)
+            def site_window():
+                rect=windows.anchor if windows is not None else None
+                return site_error.window_frame(io,rect if rect is not None else front_target_window(io))
             # (monotonic time, direction) of the last SUCCESSFUL tap, for the Maze client
             # throttle. Kept across pauses/recovery: the client's own clock does not reset.
             last_tap=None
             # The focus check above loaded AppKit/Foundation for real DesktopIO.
             activity=begin_activity()
-            pacer=LoopPacer()
+            pacer=LoopPacer(kind=self.kind)
             while not self.cancel.is_set():
                 try:
                     if io.emergency_pressed():
@@ -807,9 +846,17 @@ class DesktopWorker(QThread):
                     self.loops+=1
                     if hud is not None:
                         feed_hud(hud,ctrl,frame)
-                    if flow_hud is not None and ctrl.state is not None:
-                        from .flow_hud import feed_flow_hud
-                        feed_flow_hud(flow_hud,io,self.profile.roi,ctrl)
+                    # v18d (B4): the Flow HUD strip capture (a second synchronous capture, ~11 ms once per second)
+                    # never gates an input, so with HUD_AFTER_KEY_V18D it runs after the key block (late_hud below)
+                    hud_due=flow_hud is not None and ctrl.state is not None
+                    def late_hud(due=hud_due):
+                        if due:
+                            from .flow_hud import feed_flow_hud
+                            feed_flow_hud(flow_hud,io,self.profile.roi,ctrl)
+                    if hud_due and not self.HUD_AFTER_KEY_V18D:
+                        late_hud()
+                        hud_due=False
+                        late_hud=lambda:None
                     round_update=None
                     if continuous:
                         round_update=restart.tick(restart_io,ctrl,tuple(self.profile.roi),cancelled=self.cancel.is_set)
@@ -821,6 +868,13 @@ class DesktopWorker(QThread):
                             round_message=''
                         if round_update.clicked:
                             last_location=-1e9
+                    if site_watch is not None and site_watch.tick(
+                            frame,time.monotonic(),board=ctrl.state is not None or restart.gate.visible,
+                            window=site_window):
+                        # v18c: clean stop (no click, reload or key; keys are released below), like an end state
+                        _capture_event('site_error_page',**site_watch.event_fields())
+                        reason=site_error.SITE_ERROR_STATUS
+                        break
                     if (auto_game is not None and not restart.gate.visible
                             and not (restart.gate.awaiting and time.monotonic()-restart.gate.last_click<10.)):
                         other=auto_game.tick(time.monotonic(),ctrl.state is not None and not ctrl.recovering,look_game)
@@ -864,6 +918,7 @@ class DesktopWorker(QThread):
                         reason='Stopped'
                         break
                     if round_update and round_update.block_inputs:
+                        late_hud()
                         self.cancel.wait(.03)
                         continue
                     if self.send_keys and should_send(ctrl,result):
@@ -880,6 +935,13 @@ class DesktopWorker(QThread):
                             defer_command(ctrl,result.plan.direction,time.monotonic())
                             self.cancel.wait(.015)
                             continue
+                        if self.kind=='flow' and self.PRECISE_POST_V18I and getattr(result,'post_at',None) is not None:
+                            # v18.7: a timed Snake key goes out at its exact lead target (dispatch.hold_until)
+                            self.precise_hold_s+=hold_until(result.post_at,self.cancel)
+                            self.precise_holds+=1
+                            if self.cancel.is_set():
+                                reason='Stopped'
+                                break
                         if not flow_tap(io,result.plan.direction,self.kind):
                             if continuous:
                                 ctrl.suspend('Input target changed')
@@ -889,6 +951,7 @@ class DesktopWorker(QThread):
                             break
                         last_tap=(time.monotonic(),result.plan.direction)
                         ctrl.command_sent(result.plan.direction)
+                    late_hud()
                     self.cancel.wait(pacer.idle_s(ctrl))
                 except Exception as exc:
                     # Display asleep/locked/reconfigured, a capture region or click
@@ -921,6 +984,26 @@ class DesktopWorker(QThread):
                     io.release_all()
                 except Exception as exc:
                     reason += f' · release failed: {exc}'
+            if prev_switch is not None:
+                try:
+                    sys.setswitchinterval(prev_switch)
+                except Exception:
+                    pass
+            end_activity(activity)
+            self.stopped.emit(reason)
+    def _run_script(self):
+        """direct-v1 script mode: no capture, no OCR; see arena_bot/direct/app_glue.py."""
+        from .direct.app_glue import run_script
+        reason='Stopped'
+        activity=None
+        try:
+            activity=begin_activity()
+            # v19.11: the calibrated board region seeds the auto restart's quick button scan (None: whole window)
+            reason=run_script(self.kind,self.send_keys,self.transport,self.cancel,
+                              lambda text:self.publish(None,None,text),roi=getattr(self.profile,'roi',None))
+        except Exception as exc:
+            reason=f'{type(exc).__name__}: {exc}'
+        finally:
             end_activity(activity)
             self.stopped.emit(reason)
 

@@ -1,7 +1,7 @@
 """Snake v14: item lifetime 8 s, target tiers (score items, then power-ups, then food), the triple must-take, keeping
 the current target, straight first on ties, the FRAGILE check on straight-run paths, direct tail-safe steps for a
 snake that is not very big, the enclosure margin and the tail ghost sprite. Live states come from the v12 rounds
-(rec-analysis/flow-v12-live.md). Each test fails with its change switched off."""
+Each test fails with its change switched off."""
 import unittest
 from types import SimpleNamespace as NS
 

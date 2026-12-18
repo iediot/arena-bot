@@ -105,6 +105,21 @@ class V14Config:
     rev_lock_s: float = 0.0     # v14b (review F2): no second reversal within this time unless the best
                                 #   non-reversing option fails the worst case by tick h_strict + 2
     rev_lock_hunt: float = 0.0      # ... a reversal that gains this much while edible flames are huntable passes
+    # v19.5m3 fix B (anti-jiggle; live rec 20261214T204018035Z L2 t=141.0-148.6: 21 alternating u/d keys in 7.6 s at
+    # (7,1)-(7,3), 11 dots, no flame on the board, a utility icon up (so no calm_follow), nothing eaten). The leaf
+    # search plans from the 1-tick forecast cell, so at this near-tie fork the reverse of the current heading won by
+    # 1-2 points on every call ("down -33.0" vs "right -34.0" heading up, "up -41.0" vs "left -42.7" heading down; the
+    # open-loop replay of the recording reproduces every candidate) and nothing damped it (commit_hold / rev_lock_s off
+    # since v14b). Lock: no second reversal within jiggle_lock_s of the first while the board is CALM for it -- the
+    # best non-reversing move is worst-case safe over the whole horizon and survives with p >= 0.98 (calm_follow's
+    # test) -- unless the reversal gains >= jiggle_margin. Not during the end sweep or while an edible flame is
+    # huntable. A reversal re-decided within 0.6 s (key latency) is the same reversal. Danger (a non-calm
+    # alternative) and the diamond must-take (applied later) are never overridden.
+    # GATE (seeds 1-150, rec-archive-maze pool, 1.0 s vs off): rev10h deaths 153 -> 165, early clears 4 -> 11,
+    # game-overs 22 -> 20; rev5h deaths 253 -> 237, game-overs 48 -> 42, early 8 -> 6. It raised deaths and early
+    # clears on rev10h, so it is NOT kept: off by default (0.0 = v16.12, the code is inert).
+    jiggle_lock_s: float = 0.0      # 0 = off (v16.12); 1.0 = the gated lock
+    jiggle_margin: float = 25.0     # value points (the jiggle's ties were 1-2 points; icon / threat swings are larger)
     respawn_warn_s: float = 999.0     # v14b (review F3): eaten flame's home is lethal from t_eat + this ...
     respawn_max_s: float = 16.0     # ... until it is seen again or this long after the eat
     respawn_ex: int = 2             # ... seeded this many ticks early (~3 cells clearance with lag)
@@ -372,7 +387,7 @@ class V14Config:
     pace_orb_k: float = 1.0
     #  * KEPT DOT WHITE: while the never-clear rule holds, a path that would leave only orbs (every white dot eaten,
     #    >= 1 orb left) costs keep_white_pen; checked with <= keep_white_max white dots left [False]
-    keep_white: bool = True
+    keep_white: bool = True         # v19.5m3: on (rev10 / v16.12; user-requested white kept dot)
     keep_white_pen: float = 30.0
     keep_white_max: int = 8
     # END-OF-LEVEL SWEEP: in the last end_sweep_s seconds of the level clock (HUD time_left_hint minus clock_margin_s)
@@ -381,7 +396,7 @@ class V14Config:
     # (minus the lag) is worth sweep_dot / sweep_orb (orbs first). Safety terms are unchanged (worst-case filter, death
     # cost). Only on a FRESH HUD reading (<= sweep_hint_s old) that ran consistently for sweep_consist_s
     # (a misread HUD digit never opens the sweep early) [0 = off]
-    end_sweep_s: float = 3.0
+    end_sweep_s: float = 3.0        # v19.5m3: rev10 / v16.12 (user-requested last-3-s sweep)
     sweep_dot: float = 3.0
     sweep_orb: float = 15.0
     sweep_hint_s: float = 3.0
@@ -390,7 +405,7 @@ class V14Config:
     # presweep_w per cell of walking distance beyond farm_near_r + 1 to the nearest kept dot (park within reach of the
     # sweep; the never-clear rule still holds) [0 = off]
     presweep_s: float = 5.0
-    presweep_w: float = 1.0
+    presweep_w: float = 1.0         # v19.5m3: rev10 / v16.12
     presweep_n: int = 6
     sweep_tol_s: float = 1.5
     # DIRECT HUNT (with freeze / flameHunter, go straight for the flames). The junction search values an edible
@@ -642,7 +657,7 @@ class V14MazePlanner(JunctionMazePlanner):
                                                  "pacing_now", "icon_ctr", "pace_wait_ok", "econ_dbg",
                                                  "_icon_mem", "_eat_v", "_gold_status", "_gold_ep",
                                                  "gold_episodes", "sweep_now", "_sw_anchor", "delay_hint_ms",
-                                                 "l45_hint", "direct_hunt_hint"})
+                                                 "l45_hint", "direct_hunt_hint", "_jig_rev"})
 
     def __init__(self, config=None, legacy=None, clock=time.thread_time, v14: Optional[V14Config] = None):
         object.__setattr__(self, "v14", v14 or V14Config())
@@ -733,6 +748,7 @@ class V14MazePlanner(JunctionMazePlanner):
         self._pedible = {}     # fid -> cell of edible tracks last frame
         self._t0 = None
         self._lrev = -1e9
+        self._jig_rev = None            # v19.5m3 fix B: (last reversal ts, its direction, first decision ts)
         self.last_candidates = []      # [[dir, score, hard, alive], ...] per call (decision recorder)
         self._calm_tgt = None
         self._icon_seen = {}            # speed hunt: (cell, kind) -> first-seen timestamp (icon expiry)
@@ -1944,6 +1960,27 @@ class V14MazePlanner(JunctionMazePlanner):
                               [(round(e[2], 1)) for e in edible], {(_DIRS[k].value): round(r[0], 1) for k, r in results.items()})
             if k_best == _REV[h0]:
                 self._lrev = (now, k_best, lfirst if same else now)
+        # v19.5m3 fix B: anti-jiggle reversal lock (see V14Config.jiggle_lock_s)
+        if cfg.jiggle_lock_s > 0:     # (also at a corner / T where going straight on is a wall: the live jiggle)
+            # (last decision ts, reversal direction, first decision ts, acted = the heading has turned to it since)
+            jr_ = self._jig_rev if isinstance(self._jig_rev, tuple) else (-1e9, None, -1e9, True)
+            if jr_[1] == h0 and not jr_[3]:
+                jr_ = (jr_[0], jr_[1], jr_[2], True)
+                self._jig_rev = jr_
+            if k_best == _REV[h0]:
+                # the same, not yet acted reversal re-decided while its key is in flight
+                jsame_ = jr_[1] == k_best and not jr_[3] and 0.0 <= now - jr_[0] <= 0.6
+                if (not jsame_ and 0.0 <= now - jr_[2] < cfg.jiggle_lock_s and not sweep
+                        and not any(e[2] > 0 for e in edible)):
+                    jk_ = [k for k in results if k != k_best]
+                    if jk_:
+                        jb_ = max(jk_, key=lambda k: results[k][0])
+                        if (results[jb_][2] > Hh and results[jb_][3] >= 0.98
+                                and results[k_best][0] - results[jb_][0] < cfg.jiggle_margin):
+                            k_best = jb_
+                            self.v14stats["jiggle_lock"] = self.v14stats.get("jiggle_lock", 0) + 1
+                if k_best == _REV[h0]:
+                    self._jig_rev = (now, k_best, jr_[2] if jsame_ else now, False)
         # rev6 NEVER CLEAR EARLY: escape exception only (every non-clearing move near-certain death)
         if cfg.clear_hard and no_clear and len(results) > 1:
             clr_ = [k for k in results if results[k][0] < -0.5 * clear_pen]

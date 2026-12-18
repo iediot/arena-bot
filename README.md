@@ -26,11 +26,14 @@ search-based planners that decide each move in real time.
   remembers your choice.
 - **Maze planner.** It plans time-indexed safe paths around the moving hazards, picks up
   power-ups, and adapts to the board size and the measured input delay.
-- **Snake planner.** It plans whole routes to the food and the bonus items that keep a way back to
-  its own tail, and prefers turns that stay safe even when a key lands a cell early or late. It
-  learns the game's speed and the input delay while it plays and times each turn to land on the
-  planned cell. It plays level after level (barriers from level 2 on), goes for the score items
-  first, and keeps steering through short display freezes. See [Snake mode](#snake-mode).
+- **Snake planner.** It takes the shortest route through the bonus items and then the food, and
+  only detours when the snake could not get back to its own tail. It learns the game's speed and
+  the input delay while it plays and times each turn to land on the planned cell. It plays level
+  after level (barriers from level 2 on) and keeps steering through short display freezes. See
+  [Snake mode](#snake-mode).
+- **Vision or Script (Snake, macOS).** Vision reads the screen. Script reads the game's own
+  messages through a small Chrome extension that ships with the app, and still presses ordinary
+  arrow keys. See [Script mode](#script-mode-macos).
 - **Works in Chrome or the installed IQOS CLUB web app.** Chrome tabs and Chrome's installed web
   app (PWA) windows are both recognised as the game window. On Windows, Edge works too; on
   Linux, Chromium and Edge.
@@ -51,9 +54,10 @@ search-based planners that decide each move in real time.
 ## Snake mode
 
 The snake game runs on a 21 x 14 board. Each level lasts until its timer runs out; if the snake is
-still alive, the game moves on to the next level by itself, a little faster each time. In live
-rounds on macOS with snake planner v18.1, 5 of 7 rounds reached level 5, 2 played level 5 to the
-end, and the best scored about 2.17 million points.
+still alive, the game moves on to the next level by itself, a little faster each time. A round's
+score only counts when all five levels are finished. In 70 live rounds on macOS with snake planner
+v19.8, 56% finished level 5; finished rounds averaged about 16 million points and the best scored
+about 38 million. 1.4.0 ships v19.12.
 
 **Board.** The bot recognises the head, the body rings, the food, the bonus items and, from level 2
 on, the barriers: dark grey bars of 3-4 cells that kill like a wall. When parts of the snake are
@@ -64,33 +68,55 @@ the previous frames instead of giving up on the board.
 
 | Item | Looks like | Effect | What the bot does |
 |---|---|---|---|
-| Triple | red hexagon, "3x" | multiplies the score by 3 | goes for it first, on a route that arrives in time |
-| +50, +10 | orange / purple hexagon | 50 or 10 points | takes it next; keeps the first three score items of one kind for the game's one-time x2 combo |
-| Scissors | teal scissors | halves the length | takes it after the score items |
-| Lightning bolt | orange bolt | faster snake | takes it after the score items on levels 1-2; avoids it later |
-| Helmet | teal helmet | walls wrap for a few seconds | does not go for it (runs over it when in the way); follows the wrap from the board's border colour |
+| Triple | red hexagon, "3x" | multiplies the score by 3 | takes it, on a route that arrives in time |
+| +50, +10 | orange / purple hexagon | 50 or 10 points | takes it; the first three score items of one kind earn the game's one-time x2 combo |
+| Scissors | teal scissors | halves the length | takes it |
+| Lightning bolt | orange bolt | faster snake for about 5 s | takes it on every level (an uncollected one blocks new items) |
+| Helmet | teal helmet | walls wrap for a few seconds | takes it; follows the wrap while it is active |
 | Snowflake | orange-red snowflake | the snake stops for a moment | avoids it; resumes steering as soon as the snake moves |
 
-A route to an item is taken only if the snake, grown by everything it eats on the way, can still
-get back to its tail safely. The game spawns a new item only at a meal and only when no other item
-is on the board, so when an item the bot is not taking is about to disappear, it eats the next food
-just after the item has gone.
+The game spawns a new item only at a meal and only when no other item is on the board. Near the
+end of levels 1-4 the bot stops eating, because an item spawned then would be wiped by the level end
+and still count against the round's limits.
 
-**How it plays.** It plans the whole route to the next target and keeps it, accounting for where
-the body will be by the time the head gets to each cell, and accepts it only if the snake can still
-reach its own tail afterwards; otherwise it follows its tail. The cell the tail is leaving counts as
-body, as it does in the game. It prefers turns that stay safe if the key lands one cell early or
-late, and it avoids one-wide U-turns at the edge and turns beside a dead end. When the cell ahead
-is a wall, a barrier or the body, the game waits a moment for a turn key, and the bot sends that
-turn at once. Each key is held for 70 ms and sent at the moment that makes the turn land on the
-planned cell; the game's tick and the input delay are learned while it plays and kept per level in
-`flow_timing.json`. When the browser stops redrawing the board for a moment, the bot keeps track of
-where the snake must be and sends only the turns needed to stay alive until frames come again (on
-macOS a hanging screen capture is also cut off after 0.25 s). It keeps its own count
-of the snake's length, so a tail hidden for a moment is still planned around. It presses "Începe
-acum" on the Snake intro card (only when the Snake game art is next to it) and "Începe din nou" on
-the result card after a lost round, searching for both the way it does in Maze mode, and it ignores
-the page's intro animation.
+**How it plays.** It takes the shortest route that collects every item on the board and then the
+food. Each leg accounts for where the body will be by the time the head gets to each cell, and a
+plan is accepted only if the snake can still reach its own tail afterwards; that is the only reason
+to take a longer way. Among equally short routes it prefers fewer turns and turns that stay safe if
+a key lands a cell late. One-cell U-turns are sent as a pair of keys. When the cell ahead is a wall,
+a barrier or the body, the game waits a moment for a turn key, and the bot sends that turn at once.
+Each key is sent at the moment that makes the turn land on the planned cell; the game's tick and the
+input delay are learned while it plays and kept per level in `flow_timing.json`. When the browser
+stops redrawing the board for a moment, the bot keeps track of where the snake must be, sends only
+the turns needed to stay alive, and resynchronises when frames come again. After the round's tenth
+triple (the most a round can spawn) it plays for safety until level 5 ends. It presses "Începe acum"
+on the Snake intro card and "Începe din nou" on the result card.
+
+**Restart gate.** A round's final score is roughly its score at the first triple multiplied by 3 for
+every triple after it, so a round that starts weak cannot catch up. At the first triple pickup, if
+the score just before it (doubled while the x50 combo can still fire) is below
+`snake_restart_threshold` (default 300), the bot ends the round on purpose and starts a new one.
+Set `"snake_restart_threshold": 0` in `settings.json` (see [Usage](#usage)) to keep every round. A
+round the bot joined part-way is always kept.
+
+### Script mode (macOS)
+
+Script mode plays Snake from the game's own WebSocket messages instead of screenshots; it still
+presses ordinary arrow keys and clicks "Începe din nou" on screen, so the game window must stay in
+front. Maze always plays by vision. Script mode is macOS and Chrome only; on Windows and Linux the
+toggle is hidden.
+
+1. Load the extension once: open `chrome://extensions`, turn on **Developer mode**, click **Load
+   unpacked**, press **Cmd+Shift+G** and choose
+   `/Applications/Arena Bot.app/Contents/Resources/app/arena_bot/direct/extension` (the disk image
+   also has a copy in its `Chrome Extension` folder). "Arena Bot direct read" 1.1.0 appears. It
+   runs only on `iqos.ro` and `gft-dev.ro` pages and only forwards the game socket's messages to the
+   app on `127.0.0.1`.
+2. In Arena Bot choose **Snake** and **Script**, then press **Start**.
+3. Reload the game page (Cmd+R). A page that was open before the extension was loaded does not
+   get it until it is reloaded. The status line shows `receiving frames (N)` once a level starts.
+
+More detail and troubleshooting: [arena_bot/direct/README.md](arena_bot/direct/README.md).
 
 ## Screenshots
 
@@ -104,7 +130,7 @@ the page's intro animation.
 
 | Platform | Status | Capture | Keys and clicks | Text recognition |
 |---|---|---|---|---|
-| **macOS** 13+ (Apple silicon) | Full support, tested | Quartz | Quartz events | Apple Vision |
+| **macOS** 13+ (Apple silicon) | Full support, tested; Script mode (Snake) | Quartz | Quartz events | Apple Vision |
 | **Windows** 10/11 x64 | New in 1.1, not yet tested on a live game | `mss` | `SendInput` (scan codes) | Windows OCR, Tesseract as fallback |
 | **Linux** x64, X11 session | New in 1.1, not yet tested on a live game | `mss` | XTEST | Tesseract |
 | **Linux**, Wayland session | Limited: not supported | | | |
@@ -231,7 +257,8 @@ you play.
 ## Usage
 
 1. Open the game in Chrome (or the installed web app) and keep the board fully visible.
-2. Open Arena Bot and choose **Auto** (plays whichever game is open), **Maze** or **Snake**.
+2. Open Arena Bot and choose **Auto** (plays whichever game is open), **Maze** or **Snake**. On
+   macOS, Snake can also run in **Script** mode (see [Script mode](#script-mode-macos)).
 3. Click **Start**. The title bar shows the state: *Running*, *Paused: reason* or
    *Stopped: reason*.
 4. Click **Stop** at any time. Moving the game window or switching apps also pauses the bot.
@@ -240,8 +267,11 @@ Files the app writes, all outside the app folder:
 
 | What | macOS | Windows | Linux |
 |---|---|---|---|
-| settings (last selected game and Auto mode; `flow_timing.json`: learned Snake timing) | `~/Library/Application Support/ArenaBot/settings.json` | `%APPDATA%\ArenaBot\settings.json` | `~/.config/arena-bot/settings.json` |
+| settings (last selected game, Auto mode, Vision or Script, `snake_restart_threshold`; `flow_timing.json`: learned Snake timing) | `~/Library/Application Support/ArenaBot/settings.json` | `%APPDATA%\ArenaBot\settings.json` | `~/.config/arena-bot/settings.json` |
 | log directory | `~/Library/Logs/ArenaBot/` | `%LOCALAPPDATA%\ArenaBot\Logs\` | `~/.local/state/arena-bot/` |
+
+Script mode records each run to `~/Library/Application Support/ArenaBot/direct/` (the game's
+messages and the keys, for replaying a round).
 
 The log directory holds the decision recorder (`rec/`, `ARENA_REC=0` disables it), `app.log`
 (messages when the app was not started from a terminal) and the instance lock `bot.lock`. On

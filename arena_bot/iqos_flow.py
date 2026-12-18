@@ -78,7 +78,7 @@ LOGICAL_BOARD_ROI = (124, 359, 456, 304)      # x, y, w, h in logical screen px 
 _CARDINAL_MOD120 = {Direction.RIGHT: 0.0, Direction.DOWN: 30.0, Direction.LEFT: 60.0, Direction.UP: 90.0}
 _DIR_BY_DELTA = {d.delta: d for d in Direction}
 
-# v17: turn perception lag (rec-analysis/flow-grid-check.md, section 6). The head cell is the rounded sprite position
+# v17: turn perception lag. The head cell is the rounded sprite position
 # and the heading came from neck -> head, so a turn showed only when the sprite was half-way to the next cell: 0.43
 # cell (~80 ms) late on all 2,804 turns of 8 live rounds. The acknowledgement waited for it, and a second key sent
 # after it landed one cell late 58 % of the time (14/24; chained: 10 %). When the head sprite is TURN_SEEN_OFF cell or
@@ -128,6 +128,10 @@ CUT_PITCH_RELOCATE = False
 DROP_GUARD_V18 = True
 DROP_COVER = 0.5
 DROP_CONFIRM = 4
+# v18.3: the same guards in time at the 30 ms Snake loop (pacing FAST_FLOW_LOOP_V18D)
+FRAME_GUARDS_V18D = True
+if FRAME_GUARDS_V18D:
+    DROP_CONFIRM = 7     # ~210 ms (v18.2: 4 frames at 57 ms)
 DROP_FOOD_S = 1.0
 SHRINK_PICKUP_S = 1.5              # a drop is expected this long after the head reached a scissors cell
 # D3: in the cell after a corner the sprite sits 0.2-0.47 cell off the line on the side opposite the old heading
@@ -143,6 +147,75 @@ TAIL_TIP_TOL = 0.9
 NECK_FOOD_V18 = True
 KIND_HYST_V18 = True
 KIND_HYST = 3
+if FRAME_GUARDS_V18D:
+    KIND_HYST = 5        # ~150 ms (v18.2: 3 frames at 57 ms)
+
+# ---- v18d perf. Each switch defaults on.
+# A1: the live tracker (AdaptiveFlowTracker built without a config, app.py) works on a 2x block-averaged image
+# (``max_work_pitch``: the 43 px live pitch becomes ~21.7 px). Before v18d the live config left it None, so the
+# block-average path in ``detect`` never ran (vision 23-24 ms p50 of the ~34 ms frame-to-key delay).
+# False: the live tracker works at full resolution again (v18c).
+HALF_RES_V18D = True
+HALF_RES_PITCH = 24.0
+# A1: ``_downsample`` with cv2.resize(INTER_AREA) (~0.1 ms) instead of the numpy block mean (~7 ms); the numpy
+# version stays the fallback when cv2 is missing. False: numpy always.
+CV2_DOWNSAMPLE_V18D = True
+# A2: locked board ROI. After a frame whose detection passed on a fully visible board (cut == ""), the next frame
+# reuses that rectangle instead of ``locate_board_cut`` (a full-frame background mask, ~5 ms) when a cheap check
+# of the rectangle's four boundary lines agrees (``_roi_lock_ok``: the same span test locate_board_cut applies,
+# only on the lines just inside / just outside each edge, plus a strided board-area test). A failed frame, a cut
+# board, a different image size, a config change or every ROI_LOCK_REFRESH frames run the full locate again, so
+# window moves (shifted pixels) and cut boards (cut_relocate_due) are seen as before. False: locate every frame.
+LOCKED_ROI_V18D = True
+ROI_LOCK_REFRESH = 25              # frames between forced full locates (~0.75 s at the 30 ms loop)
+# A3 (with the 30 ms Snake loop, pacing.FAST_FLOW_LOOP_V18D): two frame-count rules keep their v18c meaning in time.
+# FROZEN_MIN_V18D: a repeated image is marked ``display_frozen`` only once it has lasted FROZEN_MIN_S (at the ~57 ms
+# v18c loop the first repeat already meant >= 57 ms of a still image; at 30 ms a 30-50 ms still image, e.g. the glide
+# ending just before a snapshot, would otherwise hold route keys and drop the tick phase in the controller). A shorter
+# repeat returns the previous state unmarked, as the same image read again did before v18.
+FROZEN_MIN_V18D = True
+FROZEN_MIN_S = 0.05
+# CONTINUITY_TIME_V18D: the body-continuity rebuild accepts a gap of up to 4 frames (v18c) OR up to
+# CONTINUITY_MAX_GAP_S since the last good state (4 frames at the v18c loop), instead of ~120 ms at 30 ms.
+CONTINUITY_TIME_V18D = True
+CONTINUITY_MAX_GAP_S = 0.23
+# v19.2: after a display freeze of
+# 0.3-1.0 s the game often ran on, and the first new image shows the head 3-9 cells further. The continuity rebuild
+# only bridged 1-2 cells, so a coiled body (which a fresh read cannot order: snake_ambiguous / unexplained_sprite) was
+# lost for good: the bot suspended, its fresh probe could not read the coil either, and the snake ran into a wall or
+# itself unsteered (20261214T024052 at 573.5: up column 16 into the top wall). JUMP_PATH_V192: a head JUMP_PATH_MAX
+# cells or fewer away is reached by the straight run ahead of the old heading, or by one turn (two L-shapes); every
+# cell of the run must carry a ring and miss the kept body; exactly one such path is accepted, then the usual ring
+# cover check of the whole body. Within FREEZE_GAP_S after a display freeze the rebuild accepts a gap up to that long.
+JUMP_PATH_V192 = True
+JUMP_PATH_MAX = 12
+FREEZE_GAP_S = 0.6
+
+# ---- v18e vision. HEAD_ANGLE_V18E: at half resolution (HALF_RES_V18D) the head triangle's 3-fold moment comes out
+# ~0.6x as strong (below ``min_head_strength`` on 22 of the 39 recognised boards, on 3 at
+# full resolution), so the heading fell back to the shared ring rotation (live v18.3: no head heading on 48 % of
+# plain frames, v18.2: 7 %).
+# On the first frames in a cell entered by a turn the rings can all still show the old heading: v18.3 reported it on
+# 11.3 % of those frames (v18.1/v18.2: 1.1-1.5 %, mostly the correct early triangle of a second key). With the switch
+# ``detect`` also measures the head sprite on a full-resolution crop of HEAD_CROP_CELLS around the head found at
+# half resolution (same masks, core and silhouette as at full resolution: identical angle and strength) and the
+# heading (``_head_tri``) reads that; the body-ring filter and everything else stay at half resolution.
+# False: the half-resolution head angle for the heading (v18.3).
+HEAD_ANGLE_V18E = True
+HEAD_CROP_CELLS = 1.5            # half-width of the crop, cells (a hole touching the head silhouette lies inside)
+# RING_CORNER_V18E: when the triangle is too weak, the shared ring rotation is not used as the heading if it equals the
+# heading before the neck while the neck is a corner (cells[2] -> cells[1] != cells[1] -> cells[0]): the rings then
+# show the body before the turn, not the head. Live v18.3: after such an old-heading read on the first frame of a
+# cell entered by a turn, the head's next move went along that heading 8.9 % of the time, the same as after a
+# correct read (7.9 %), and straight on 87 %; neck -> head is used instead. In v18.1/v18.2, whose old-heading reads
+# came from the full-resolution triangle, 49-67 % were followed by a move along it (the early triangle of a second
+# key), so the triangle itself is not overruled. False: rings as in v18.3.
+RING_CORNER_V18E = True
+
+try:                               # A1: optional (the numpy block mean is the fallback)
+    import cv2 as _cv2
+except Exception:                  # pragma: no cover - cv2 is part of the app's environment
+    _cv2 = None
 
 
 def turn_from_offset(base, hu, hv, cell, old=None):
@@ -318,6 +391,10 @@ class FlowDetection:
     turn_seen: bool = False    # v17: the head sprite has left its cell's line sideways (TURN_SEEN_V17)
     cut: str = ""              # v18: inferred board side(s) / failed grid checks, e.g. "L,cols" (GRID_CHECK_V18)
     edge_missing: bool = False  # v18.1: the border line was not seen at a side edge (helmet look); diagnostic only
+    roi_locked: bool = False   # v18d (A2): the board rectangle came from the tracker's lock, not locate_board_cut
+    # v18e (HEAD_ANGLE_V18E): the head's (angle, strength) measured at full resolution when detect worked on a
+    # downsampled image (None at full resolution or when not measured); used for the heading only (``_head_tri``)
+    head_tri: tuple[float, float] | None = None
 
 
 class FlowError(Exception):
@@ -626,14 +703,52 @@ def _corner_mask_uncached(shape: tuple[int, int], roi: tuple[int, int, int, int]
 
 def _downsample(rgb: np.ndarray, f: int) -> np.ndarray:
     h, w = (rgb.shape[0] // f) * f, (rgb.shape[1] // f) * f
+    if CV2_DOWNSAMPLE_V18D and _cv2 is not None:
+        # v18d (A1): INTER_AREA at an integer factor is the f x f block mean (rounded), like the numpy path below
+        try:
+            src = rgb[:h, :w]
+            if src.dtype != np.uint8:
+                src = src.astype(np.uint8)      # _as_rgb_u8 already clipped to 0..255
+            out = _cv2.resize(src, (w // f, h // f), interpolation=_cv2.INTER_AREA)
+            if out.ndim == 3 and out.shape[2] == rgb.shape[2]:
+                return out.astype(np.int16)
+        except Exception:
+            pass
     blocks = rgb[:h, :w].reshape(h // f, f, w // f, f, 3).astype(np.float32)
     return np.rint(blocks.mean(axis=(1, 3))).astype(np.int16)
 
 
-def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None) -> FlowDetection:
+def _roi_lock_ok(rgb: np.ndarray, roi: tuple[int, int, int, int], cfg: IQOSFlowConfig) -> bool:
+    """v18d (A2): ``locate_board_cut`` would find ``roi`` again on this image, judged on the rectangle's boundary
+    lines only: the background span test of locate_board_cut (share of background pixels > 0.25) passes on the
+    first / last row and column inside and fails on the row / column just outside each edge (rows over the full
+    width, columns over the rectangle's rows, as there), and the image is still >= 15 % background (strided). Only
+    a fully visible board (a pixel line outside every edge) can be locked."""
+    h, w = rgb.shape[:2]
+    try:
+        x0, y0, x1, y1 = (int(v) for v in roi)
+    except (TypeError, ValueError):
+        return False
+    if not (0 < x0 < x1 < w and 0 < y0 < y1 < h):
+        return False
+    bgc = np.asarray(cfg.background, dtype=np.int16)
+    tol = cfg.bg_tolerance
+    rows = (np.abs(rgb[[y0 - 1, y0, y1 - 1, y1], :] - bgc).max(-1) <= tol).mean(1)
+    if not (rows[0] <= 0.25 < rows[1] and rows[2] > 0.25 >= rows[3]):
+        return False
+    cols = (np.abs(rgb[y0:y1, [x0 - 1, x0, x1 - 1, x1]] - bgc).max(-1) <= tol).mean(0)
+    if not (cols[0] <= 0.25 < cols[1] and cols[2] > 0.25 >= cols[3]):
+        return False
+    return bool((np.abs(rgb[::4, ::4] - bgc).max(-1) <= tol).mean() >= 0.15)
+
+
+def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None,
+           roi_lock: tuple[int, int, int, int] | None = None) -> FlowDetection:
     """Find board, head, rings and unknown sprites (no snake ordering yet).
 
     Raises ``FlowError``; its ``detection`` carries whatever was found.
+    ``roi_lock`` (v18d A2): the board rectangle of the tracker's previous passed frame on a fully visible board;
+    it is used instead of ``locate_board_cut`` when ``_roi_lock_ok`` agrees (``FlowDetection.roi_locked``).
     """
     cfg = cfg or IQOSFlowConfig()
     try:
@@ -641,7 +756,11 @@ def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None) -> FlowDetection:
     except ValueError as exc:
         raise FlowError(f"invalid_image: {exc}") from None
     # v18: the border check runs after the overlay test (countdown / menu frames keep their reasons)
-    roi, cut = locate_board_cut(rgb, cfg, check_border=False)
+    locked = bool(LOCKED_ROI_V18D and roi_lock is not None and cfg.roi is None and _roi_lock_ok(rgb, roi_lock, cfg))
+    if locked:
+        roi, cut = tuple(int(v) for v in roi_lock), ""      # type: ignore[union-attr]
+    else:
+        roi, cut = locate_board_cut(rgb, cfg, check_border=False)
     grid = _Grid(roi, cfg)
     if grid.pitch < 8:
         raise FlowError("board_too_small")
@@ -708,7 +827,8 @@ def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None) -> FlowDetection:
             overlay |= area > cfg.overlay_area * pitch * pitch
     if overlay:
         raise FlowError("overlay_or_unknown_large", FlowDetection(
-            roi, (grid.px, grid.py), None, (), tuple(unknown), unknown_boxes=tuple(unknown_boxes), cut=cut))
+            roi, (grid.px, grid.py), None, (), tuple(unknown), unknown_boxes=tuple(unknown_boxes), cut=cut,
+            roi_locked=locked))
     edge_missing = bool(BORDER_CHECK_V18 and roi[0] > 0 and roi[2] < rgb.shape[1]
                         and not border_edges_ok(rgb, *roi, cfg.background))
     if edge_missing and BORDER_PER_FRAME_V18:
@@ -717,6 +837,7 @@ def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None) -> FlowDetection:
     # ---- items: classify every unknown blob by its cell; teal items (helmet, scissors) are masked out of
     # the cyan layer so they are never mistaken for the head or body rings.
     items: list = []
+    teal_boxes: list[tuple[int, int, int, int]] = []     # v18e: full-res boxes masked out of the cyan layer
     if cfg.classify_items and unknown:
         from .flow_items import classify_patch
         for sp in unknown:
@@ -737,6 +858,7 @@ def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None) -> FlowDetection:
                 sx0, sy0 = max(0, fx0 // f - cx0), max(0, fy0 // f - cy0)
                 sx1, sy1 = max(0, -(-fx1 // f) - cx0), max(0, -(-fy1 // f) - cy0)
                 cyan[sy0:sy1, sx0:sx1] = False
+                teal_boxes.append((fx0, fy0, fx1, fy1))
 
     # ---- rings via enclosed holes ------------------------------------------------------
     solid = (dilate(cyan, 1) & fg) | cyan
@@ -772,6 +894,7 @@ def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None) -> FlowDetection:
     filled = solid | hole_mask
     core = erode(solid & ~hole_mask, core_r)
     heads: list[Sprite] = []
+    head_tris: list[tuple[float, float] | None] = []     # v18e: full-res (angle, strength) per head (HEAD_ANGLE_V18E)
     big_blob = False
     if core.any():
         lab_c, n_c, core_boxes = label_components(core, 8, boxes=True)
@@ -796,12 +919,18 @@ def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None) -> FlowDetection:
             keep = (hx_ - kx) ** 2 + (hy_ - ky) ** 2 <= (0.48 * pitch) ** 2
             ang, strength = _orientation(hx_[keep].astype(float), hy_[keep].astype(float), kx, ky)
             heads.append(replace(cand, angle=ang, strength=strength))
+            if f > 1 and HEAD_ANGLE_V18E:
+                try:
+                    head_tris.append(_head_orientation_full(rgb, roi, grid, cfg, cand.x, cand.y, teal_boxes))
+                except Exception:       # the crop measurement never fails a frame: the half-resolution angle stays
+                    head_tris.append(None)
     cyan_area = float(cyan.sum()) / (pitch * pitch)
     explained = len(heads) * cfg.head_sprite_area + len(rings) * cfg.ring_sprite_area
     det = FlowDetection(roi, (grid.px, grid.py), heads[0] if len(heads) == 1 else None,
                         tuple(rings), tuple(unknown), unknown_boxes=tuple(unknown_boxes),
                         cyan_excess=cyan_area - explained, items=tuple(items), barriers=tuple(barriers), cut=cut,
-                        edge_missing=edge_missing)
+                        edge_missing=edge_missing, roi_locked=locked,
+                        head_tri=head_tris[0] if len(heads) == 1 and len(head_tris) == 1 else None)
     if big_blob:
         raise FlowError("unknown_cyan_blob", det)
     if not heads:
@@ -817,6 +946,75 @@ def detect(rgb_in: Any, cfg: IQOSFlowConfig | None = None) -> FlowDetection:
         det = replace(det, items=tuple(det.items) + tuple((c, "unknown") for c in extra
                                                           if all(c != ic for ic, _ in det.items)))
     return det
+
+
+def _head_orientation_full(rgb: np.ndarray, roi: tuple[int, int, int, int], grid: "_Grid", cfg: IQOSFlowConfig,
+                           x: float, y: float, teal_boxes=()) -> tuple[float, float] | None:
+    """v18e (HEAD_ANGLE_V18E): ``(angle, strength)`` of the head sprite whose half-resolution core centroid is at image
+    pixel ``(x, y)``, measured on a full-resolution crop of HEAD_CROP_CELLS around it the way ``detect`` measures it
+    without downsampling: background / cyan masks (``teal_boxes``: item cells masked out of the cyan layer), enclosed
+    ring holes, the eroded solid core nearest ``(x, y)`` and its silhouette within 0.48 pitch. None when no head core
+    lies within 0.4 cell of ``(x, y)`` (the caller keeps the half-resolution values)."""
+    pitch = grid.pitch
+    r = int(math.ceil(HEAD_CROP_CELLS * pitch))
+    h, w = rgb.shape[:2]
+    x0, y0, x1, y1 = roi
+    cx0, cy0 = max(0, x0, int(x) - r), max(0, y0, int(y) - r)
+    cx1, cy1 = min(w, x1, int(x) + r + 1), min(h, y1, int(y) + r + 1)
+    if cx1 - cx0 < 8 or cy1 - cy0 < 8:
+        return None
+    sub = rgb[cy0:cy1, cx0:cx1]
+    inside = _corner_mask_uncached(sub.shape[:2], (x0 - cx0, y0 - cy0, x1 - cx0, y1 - cy0),
+                                   cfg.corner_radius_frac * pitch)
+    r_, g_, b_ = sub[..., 0], sub[..., 1], sub[..., 2]
+    fg = (np.abs(sub - np.asarray(cfg.background, dtype=np.int16)).max(-1) > cfg.bg_tolerance) & inside
+    cyan = fg & (b_ - r_ > 25) & (g_ - r_ > 25)
+    for fx0, fy0, fx1, fy1 in teal_boxes:
+        cyan[max(0, fy0 - cy0):max(0, fy1 - cy0), max(0, fx0 - cx0):max(0, fx1 - cx0)] = False
+    solid = (dilate(cyan, 1) & fg) | cyan
+    hole_mask = np.zeros_like(cyan)
+    lab_bg, n_bg, bg_boxes = label_components(~solid & inside, 4, boxes=True)
+    if n_bg:
+        # holes cut by the crop border touch the array border and are skipped, like holes at the board edge
+        edge_touch = set(np.unique(lab_bg[_edge_band(inside)]).tolist())
+        lo, hi = cfg.hole_area[0] * pitch * pitch, cfg.hole_area[1] * pitch * pitch
+        for i, (bx0, by0, bx1, by1, area) in enumerate(bg_boxes, start=1):
+            if i in edge_touch or not lo <= area <= hi:
+                continue
+            bw, bh = bx1 - bx0, by1 - by0
+            if max(bw, bh) > 0.85 * pitch or min(bw, bh) < 0.25 * pitch:
+                continue
+            hole_mask[by0:by1, bx0:bx1] |= lab_bg[by0:by1, bx0:bx1] == i
+    core_r = max(2, int(round(cfg.head_core_frac * pitch)))
+    filled = solid | hole_mask
+    core = erode(solid & ~hole_mask, core_r)
+    if not core.any():
+        return None
+    lab_c, _n, core_boxes = label_components(core, 8, boxes=True)
+    px, py = x - cx0 - 0.5, y - cy0 - 0.5           # the sprite centre is the core centroid + 0.5 px
+    best = None
+    for i, (bx0, by0, bx1, by1, area) in enumerate(core_boxes, start=1):
+        if not cfg.min_head_core_area * pitch * pitch <= area <= cfg.max_head_core_area * pitch * pitch:
+            continue
+        ys, xs = np.nonzero(lab_c[by0:by1, bx0:bx1] == i)
+        kx, ky = float(xs.mean()) + bx0, float(ys.mean()) + by0
+        dist = math.hypot(kx - px, ky - py)
+        if dist <= 0.4 * pitch and (best is None or dist < best[0]):
+            best = (dist, i, kx, ky, bx0, by0, bx1, by1)
+    if best is None:
+        return None
+    _d, i, kx, ky, bx0, by0, bx1, by1 = best
+    m = core_r + 2
+    wx0, wy0 = max(0, bx0 - m), max(0, by0 - m)
+    wx1, wy1 = min(sub.shape[1], bx1 + m), min(sub.shape[0], by1 + m)
+    recon = dilate(lab_c[wy0:wy1, wx0:wx1] == i, core_r + 1) & filled[wy0:wy1, wx0:wx1]
+    hy_, hx_ = np.nonzero(recon)
+    hy_, hx_ = hy_ + wy0, hx_ + wx0
+    keep = (hx_ - kx) ** 2 + (hy_ - ky) ** 2 <= (0.48 * pitch) ** 2
+    ang, strength = _orientation(hx_[keep].astype(float), hy_[keep].astype(float), kx, ky)
+    if ang is None:
+        return None
+    return ang, strength
 
 
 def _barrier_pass(other: np.ndarray, sub: np.ndarray, wgrid: "_Grid", origin: tuple[int, int],
@@ -891,6 +1089,19 @@ def _far_cyan_cells(cyan: np.ndarray, sprites: list, sprite, pitch: float, cfg: 
 def _offset(sp: Sprite) -> float:
     """Distance (Chebyshev, cells) of a sprite from its nearest cell centre."""
     return max(abs(sp.u - round(sp.u)), abs(sp.v - round(sp.v)))
+
+
+def _head_tri(det: FlowDetection, cfg: IQOSFlowConfig) -> float | None:
+    """The head-triangle angle the heading is read from, or None when the triangle is too weak to tell
+    (``min_head_strength``). v18e (HEAD_ANGLE_V18E): the full-resolution measurement when ``detect`` made one; the
+    body-ring filter in ``assemble`` keeps using the sprite's own (working-resolution) angle."""
+    head = det.head
+    if head is None:
+        return None
+    ang, strength = head.angle, head.strength
+    if HEAD_ANGLE_V18E and det.head_tri is not None:
+        ang, strength = det.head_tri
+    return ang if ang is not None and strength >= cfg.min_head_strength else None
 
 
 def _cell(sp: Sprite) -> Cell:
@@ -1099,7 +1310,7 @@ def assemble(det: FlowDetection, cfg: IQOSFlowConfig,
     food_cells = [c for c in food_cells if c not in obstacles]
 
     # direction: head triangle, else the shared ring rotation, else neck -> head
-    head_dir, head_err = cardinal_from_angle(head_angle)
+    head_dir, head_err = cardinal_from_angle(_head_tri(det, cfg))
     if head_err > cfg.direction_angle_tol:
         head_dir = None
     if head_dir is None:
@@ -1107,6 +1318,10 @@ def assemble(det: FlowDetection, cfg: IQOSFlowConfig,
                      if rg.angle is not None and rg.strength >= cfg.min_ring_strength]
         if ring_dirs and len({d for d, _ in ring_dirs}) == 1 and max(e for _, e in ring_dirs) <= cfg.direction_angle_tol:
             head_dir = ring_dirs[0][0]
+            if RING_CORNER_V18E and len(cells) > 2 and head_dir is _DIR_BY_DELTA.get(
+                    _delta(cells[2], cells[1], cols, rows, cfg.wrap)) and head_dir is not _DIR_BY_DELTA.get(
+                    _delta(cells[1], cells[0], cols, rows, cfg.wrap)):
+                head_dir = None     # v18e: the rings show the heading before the corner the head has just left
     body_dir = _DIR_BY_DELTA.get(_delta(cells[1], cells[0], cols, rows, cfg.wrap)) if len(cells) > 1 else None
     direction = head_dir
     if head_dir is not None and body_dir is not None and head_dir is body_dir.opposite:
@@ -1141,11 +1356,12 @@ def _delta(a: Cell, b: Cell, cols: int, rows: int, wrap: bool) -> Cell:
 
 
 def recognize(rgb: Any, cfg: IQOSFlowConfig | None = None, food_hint: Iterable[Cell] = (),
-              prev_head: Cell | None = None) -> FlowDetection:
+              prev_head: Cell | None = None, roi_lock: tuple[int, int, int, int] | None = None) -> FlowDetection:
     """``detect`` + ``assemble``; raises ``FlowError`` (with ``.reason``) on failure.
-    ``prev_head``: the previous frame's head cell; a head 2+ cells from it is a catch-up jump (JUMP_V18)."""
+    ``prev_head``: the previous frame's head cell; a head 2+ cells from it is a catch-up jump (JUMP_V18).
+    ``roi_lock``: the previous frame's board rectangle (v18d A2, see ``detect``)."""
     cfg = cfg or IQOSFlowConfig()
-    det = detect(rgb, cfg)
+    det = detect(rgb, cfg, roi_lock=roi_lock) if roi_lock is not None else detect(rgb, cfg)
     return assemble(det, cfg, food_hint, after_jump=_head_jumped(det, prev_head, cfg))
 
 
@@ -1215,6 +1431,12 @@ class IQOSFlowTracker:
         self.cut_frames = 0
         self._cut_next = -1e9
         self._cut_tries = 0
+        # v18d (A2): locked board rectangle (roi, image shape, config) and frames since the last full locate
+        self._roi_lock: tuple | None = None
+        self._roi_lock_age = 0
+        self._roi_passed: tuple | None = None
+        self.roi_lock_hits = 0          # frames that skipped locate_board_cut
+        self.roi_lock_misses = 0        # full locates that found another rectangle than the lock (diagnostic)
 
     @property
     def last_state(self) -> GameState | None:
@@ -1236,12 +1458,15 @@ class IQOSFlowTracker:
         obs = self._fz_obs
         if obs is None or obs.state is None:
             return None         # nothing to repeat: recognise as before v18 (a pending jump is confirmed as in v17)
-        self.frozen_frames += 1
         st = obs.state
+        fs = float(max(0.0, ts - self._fz_since))
+        marked = not (FROZEN_MIN_V18D and fs < FROZEN_MIN_S)      # v18d (A3): a still image shorter than that
+        if marked:
+            self.frozen_frames += 1
+            self._fz_seen_t = ts        # v19.2 (JUMP_PATH_V192): the last frozen image, for the continuity gap
         # The frame counter does not advance (a repeated image is not a new frame: no jump budget, no pending
         # confirmation), but the state stays current as it did when the same image was read again before v18.
-        st = replace(st, timestamp=ts, display_frozen=True, frozen_s=float(max(0.0, ts - self._fz_since)),
-                     jumped=False)
+        st = replace(st, timestamp=ts, display_frozen=marked, frozen_s=fs if marked else 0.0, jumped=False)
         if self._last is not None:
             self._last, self._last_ts = st, ts
         return Observation(st, obs.reason, obs.labels)
@@ -1254,7 +1479,40 @@ class IQOSFlowTracker:
                 return fz
         obs = self._observe(rgb, ts)
         self._fz_obs = obs
+        if LOCKED_ROI_V18D:
+            self._update_roi_lock(obs)
         return obs
+
+    # ------------------------------------------------------------------ v18d A2: locked board ROI
+    def _roi_lock_for(self, rgb: Any) -> tuple[int, int, int, int] | None:
+        """The rectangle to try instead of locate_board_cut on this frame, or None (full locate)."""
+        lock = self._roi_lock
+        self._roi_passed = None
+        if not LOCKED_ROI_V18D or lock is None:
+            return None
+        roi, shape, cfg = lock
+        if cfg is not self.config or getattr(rgb, "shape", None) != shape or self._roi_lock_age >= ROI_LOCK_REFRESH:
+            self._roi_lock = None
+            return None
+        return roi
+
+    def _update_roi_lock(self, obs: Observation) -> None:
+        """Lock after a frame whose detection passed on a fully visible board and gave a state; unlock otherwise."""
+        passed = self._roi_passed
+        self._roi_passed = None
+        if obs.state is None or passed is None:
+            self._roi_lock = None
+            return
+        roi, shape, locked = passed
+        old = self._roi_lock
+        if locked:
+            self._roi_lock_age += 1
+            self.roi_lock_hits += 1
+        else:
+            if old is not None and old[0] != roi:
+                self.roi_lock_misses += 1
+            self._roi_lock_age = 0
+        self._roi_lock = (roi, shape, self.config)
 
     # ------------------------------------------------------------------ v18 helpers
     def _gap(self, a: Cell, b: Cell) -> int:
@@ -1389,8 +1647,10 @@ class IQOSFlowTracker:
             self._last = None
             self._pending = None
         prev_head = self._last.snake[0] if self._last is not None and self._last.snake else None
+        lock = self._roi_lock_for(rgb) if LOCKED_ROI_V18D else None
         try:
-            det = recognize(rgb, cfg, self._food_hint, prev_head=prev_head)
+            det = (recognize(rgb, cfg, self._food_hint, prev_head=prev_head, roi_lock=lock) if lock is not None
+                   else recognize(rgb, cfg, self._food_hint, prev_head=prev_head))
         except FlowError as exc:
             self.last_detection = exc.detection
             self._note_cut(exc.detection)
@@ -1400,6 +1660,8 @@ class IQOSFlowTracker:
                 return rebuilt
             return Observation(None, exc.reason, None)
         self._note_cut(det)
+        if LOCKED_ROI_V18D and not getattr(det, "cut", "") and getattr(det, "roi", None) is not None:
+            self._roi_passed = (tuple(det.roi), getattr(rgb, "shape", None), bool(getattr(det, "roi_locked", False)))
         jumped = _head_jumped(det, prev_head, cfg)
         det = self._neck_food(det)
         det = self._note_items(det, det.snake[0] if det.snake else None, ts)
@@ -1495,7 +1757,12 @@ class IQOSFlowTracker:
         cfg = self.config
         last = self._last
         if (not cfg.continuity or det is None or det.head is None or last is None or not last.snake
-                or not reason.startswith(self.CONTINUITY_REASONS) or self._frame - self._last_frame > 4):
+                or not reason.startswith(self.CONTINUITY_REASONS)
+                or (self._frame - self._last_frame > 4
+                    and not (CONTINUITY_TIME_V18D and 0.0 <= ts - self._last_ts <= CONTINUITY_MAX_GAP_S)
+                    and not (JUMP_PATH_V192 and 0.0 <= ts - self._last_ts <= FREEZE_GAP_S
+                             and getattr(self, "_fz_seen_t", None) is not None
+                             and 0.0 <= ts - self._fz_seen_t <= FREEZE_GAP_S))):
             return None
         if reason.startswith("unexplained_sprite") and det.cyan_excess > cfg.continuity_max_excess:
             return None
@@ -1527,6 +1794,43 @@ class IQOSFlowTracker:
         self._food_hint = set(food)
         self.continued = getattr(self, "continued", 0) + 1
         return Observation(state, "ok:continuity", labels_for(det2, last.width, last.height))
+
+
+def _jump_path(h: Cell, h0: Cell, old: tuple, last: GameState, W: int, H: int, ring_at) -> list | None:
+    """v19.2 (JUMP_PATH_V192): the new head cells, head first, from ``h0`` to ``h`` (3+ cells, no edge crossing):
+    straight on along the old heading, or one turn (the two L-shapes). Every new cell carries a ring and is not part of
+    the body that stays. None unless exactly one path fits."""
+    dx, dy = h[0] - h0[0], h[1] - h0[1]
+    sx, sy = (dx > 0) - (dx < 0), (dy > 0) - (dy < 0)
+    legs = []
+    if dx == 0 or dy == 0:
+        legs.append([((sx, sy), abs(dx) + abs(dy))])
+    else:
+        legs.append([((sx, 0), abs(dx)), ((0, sy), abs(dy))])
+        legs.append([((0, sy), abs(dy)), ((sx, 0), abs(dx))])
+    hd = last.direction.delta if last.direction is not None else None
+    n = abs(dx) + abs(dy)
+    stay = set(old[:max(0, len(old) - n)])
+    fits = []
+    for path_legs in legs:
+        first = path_legs[0][0]
+        if hd is not None and (first[0] == -hd[0] and first[1] == -hd[1]):
+            continue                    # a reversal
+        cells, c = [], h0
+        for (ux, uy), k in path_legs:
+            for _ in range(k):
+                c = (c[0] + ux, c[1] + uy)
+                cells.append(c)
+        if any(not (0 <= x < W and 0 <= y < H) for x, y in cells):
+            continue
+        if any(c in stay for c in cells):
+            continue
+        if not all(ring_at(c) for c in cells[:-1]):
+            continue                    # the head cell itself carries the head sprite
+        fits.append(cells)
+    if len(fits) != 1:
+        return None
+    return list(reversed(fits[0]))
 
 
 def rebuild_snake(det: FlowDetection, last: GameState, cfg: IQOSFlowConfig, cover: float | None = None,
@@ -1580,6 +1884,10 @@ def rebuild_snake(det: FlowDetection, last: GameState, cfg: IQOSFlowConfig, cove
         else:
             return None
         new_cells = [h, mid]
+    elif JUMP_PATH_V192 and dist <= JUMP_PATH_MAX:
+        new_cells = _jump_path(h, h0, old, last, W, H, ring_at)
+        if new_cells is None:
+            return None
     else:
         return None
     grow = sum(1 for c in new_cells if c in last.food)
@@ -1653,8 +1961,9 @@ def rebuild_snake(det: FlowDetection, last: GameState, cfg: IQOSFlowConfig, cove
         direction = last.direction
     turn_seen = False
     tri = None
-    if after_jump and JUMP_V18 and det.head.angle is not None and det.head.strength >= cfg.min_head_strength:
-        tri, err = cardinal_from_angle(det.head.angle)
+    tri_angle = _head_tri(det, cfg) if after_jump and JUMP_V18 else None
+    if tri_angle is not None:
+        tri, err = cardinal_from_angle(tri_angle)
         if err > cfg.direction_angle_tol or (direction is not None and tri is direction.opposite):
             tri = None
     if tri is not None:
@@ -1885,6 +2194,13 @@ def estimate_geometry(rgb: Any, cols_options: Sequence[int] = ADAPTIVE_COLS) -> 
             "corner_radius_frac": round(max(0.42, 1.2 * radius / pitch), 3)}
 
 
+def live_flow_config(**overrides: Any) -> IQOSFlowConfig:
+    """v18d (A1): the live tracker's config: the calibrated defaults, at half resolution when HALF_RES_V18D."""
+    kw: dict[str, Any] = {"max_work_pitch": HALF_RES_PITCH if HALF_RES_V18D else None}
+    kw.update(overrides)
+    return IQOSFlowConfig(**kw)
+
+
 class AdaptiveFlowTracker(IQOSFlowTracker):
     """``IQOSFlowTracker`` that re-derives background/aspect/rows when the calibrated geometry fails.
 
@@ -1894,6 +2210,8 @@ class AdaptiveFlowTracker(IQOSFlowTracker):
     BOARD_FAILS = ("board_not_found", "board_aspect", "board_cut_off", "board_too_small")
 
     def __init__(self, config: IQOSFlowConfig | None = None) -> None:
+        if config is None:
+            config = live_flow_config()     # v18d (A1): the app builds the live tracker without a config
         super().__init__(config)
         self.base_config = self.config
         self.geometry: dict[str, Any] | None = None     # last adopted estimate (None = calibrated defaults)

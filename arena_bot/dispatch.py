@@ -68,3 +68,35 @@ def flow_tap(io,direction,kind,hold_s=None):
         except TypeError:
             pass
     return io.tap(direction)
+
+
+# v18.7: a timed key carries the monotonic instant at which its lead
+# equals the target (Decision.post_at); the worker holds the post until then. The game buffers a key per server tick,
+# so the post instant only has to fall inside the right tick window; holding to the computed instant removes the loop's
+# +-15 ms send quantisation and the frame-to-key spread. A deadline further away than PRECISE_MAX_HOLD_S is not held
+# (the key goes at once, as before).
+PRECISE_MAX_HOLD_S = 0.08
+PRECISE_SPIN_S = 0.002
+
+
+def hold_until(deadline, cancel=None, clock=None, max_hold_s=PRECISE_MAX_HOLD_S, spin_s=PRECISE_SPIN_S):
+    """Wait until monotonic ``deadline`` (a coarse wait, then a short spin for the last ``spin_s``). Returns the
+    seconds held (0.0: no hold: past, None, or more than ``max_hold_s`` away). ``cancel``: an Event that ends it."""
+    import time
+    clock = time.monotonic if clock is None else clock
+    if deadline is None:
+        return 0.0
+    t0 = clock()
+    rem = deadline - t0
+    if rem <= 0.0 or rem > max_hold_s:
+        return 0.0
+    if rem > spin_s:
+        if cancel is not None:
+            if cancel.wait(rem - spin_s):
+                return clock() - t0
+        else:
+            time.sleep(rem - spin_s)
+    while clock() < deadline:
+        if cancel is not None and cancel.is_set():
+            break
+    return clock() - t0

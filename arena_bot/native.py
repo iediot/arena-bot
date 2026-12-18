@@ -47,6 +47,8 @@ from .platform.macos import (  # noqa: F401
     ESCAPE_KEYCODE,
     FAST_CONVERT,
     DeadlineCapture,
+    FRONT_REUSE_S,
+    TCC_RECHECK_S,
     DesktopIO,
     _app_executable,
     _buffer_bytes,
@@ -55,6 +57,7 @@ from .platform.macos import (  # noqa: F401
     _pixel_view,
     _rgb_channel_offsets,
     is_chrome_app_shim,
+    set_thread_qos_interactive,
 )
 
 __all__ = [
@@ -73,4 +76,5 @@ __all__ = [
     "Rect",
     "validate_point",
     "validate_roi",
+    "set_thread_qos_interactive",
 ]

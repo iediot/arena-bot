@@ -311,7 +311,63 @@ def _find_grid_info(img: np.ndarray, cols: int | None, rows: int | None
     occ[np.clip(iy, 0, nr - 1), np.clip(ix, 0, nc - 1)] = True
     info["edge_cov"] = float(min(occ[0].mean(), occ[-1].mean(), occ[:, 0].mean(), occ[:, -1].mean()))
     info["squares"] = float(occ.sum())
+    info["occ"] = occ           # v19.5m2: wall-square occupancy (rows x cols) for _snap_known_grid
     return BoardGeometry(x0 - px / 2, y0 - py / 2, px, py, nc, nr), "ok", info
+
+
+# v19.5m2 (L5 "Maze board is clipped: 27x17 lattice", live v19.5 2026-12-14, 2/2 L5 starts): the IQOS boards come
+# in four sizes only (rec-archive-maze, 451 level starts: L1-L2 21x15, L3 23x15, L4 23x17, L5 25x17). The 25-column
+# L5 board fills the game panel, so a few gray, square-ish blobs at the panel edge can sit on the lattice phase and
+# link to the board across one empty column (the cluster link spans 2.6 pitches): a 27-column lattice whose outer
+# column is sparse fails the perimeter check, and v16.10 then rejected every L5 frame. _snap_known_grid accepts the
+# known-size board INSIDE such a lattice. Used only where the tracker would otherwise report "clipped", and only for
+# a lattice that is not itself a known size (a known-size lattice with a weak edge is a real clip / overlay: as before).
+KNOWN_GRIDS = ((21, 15), (23, 15), (23, 17), (25, 17))
+SNAP_KNOWN_GRID = True      # kill switch: False = v16.10 (reject the whole lattice as clipped)
+SNAP_MAX_OUTSIDE = 0.10     # wall squares outside the snapped board: at most this share of all lattice squares
+
+
+def _snap_known_grid(geo: BoardGeometry, info: dict) -> tuple[BoardGeometry | None, str]:
+    """The single known-size board inside an over-wide lattice ``geo`` (from ``_find_grid_info``), or None.
+
+    Accepted only when: the lattice is not itself a known size; the sub-board has a strong perimeter (every edge
+    >= SHRINK_EDGE_MIN, the REQ-CV-1 bar: real perimeters 0.93, densest interior line 0.81); every trimmed
+    row/column is sparse (< EDGE_MIN: it cannot be a board perimeter); at most SNAP_MAX_OUTSIDE of the squares lie
+    outside; and the largest such sub-board is unique (no ambiguity about where the board is)."""
+    occ = info.get("occ") if isinstance(info, dict) else None
+    if occ is None or not SNAP_KNOWN_GRID:
+        return None, "no occupancy"
+    nr, nc = occ.shape
+    if (nc, nr) in KNOWN_GRIDS:
+        return None, "lattice is a known size"
+    total = float(occ.sum())
+    col_cov = occ.mean(axis=0)
+    row_cov = occ.mean(axis=1)
+    found = []
+    for kc, kr in KNOWN_GRIDS:
+        if kc > nc or kr > nr:
+            continue
+        for oy in range(nr - kr + 1):
+            for ox in range(nc - kc + 1):
+                sub = occ[oy:oy + kr, ox:ox + kc]
+                cov = float(min(sub[0].mean(), sub[-1].mean(), sub[:, 0].mean(), sub[:, -1].mean()))
+                if cov < SHRINK_EDGE_MIN:
+                    continue
+                trimmed = list(col_cov[:ox]) + list(col_cov[ox + kc:]) + list(row_cov[:oy]) + list(row_cov[oy + kr:])
+                if trimmed and max(trimmed) >= EDGE_MIN:
+                    continue
+                if total <= 0 or (total - float(sub.sum())) > SNAP_MAX_OUTSIDE * total:
+                    continue
+                found.append((kc * kr, kc, kr, ox, oy, cov))
+    if not found:
+        return None, "no known-size board inside"
+    top = max(f[0] for f in found)
+    best = [f for f in found if f[0] == top]
+    if len(best) != 1:
+        return None, "ambiguous"
+    _a, kc, kr, ox, oy, cov = best[0]
+    return (BoardGeometry(geo.x + ox * geo.pitch_x, geo.y + oy * geo.pitch_y, geo.pitch_x, geo.pitch_y, kc, kr),
+            f"{nc}x{nr} -> {kc}x{kr} at +{ox},+{oy} (edge {cov:.2f})")
 
 
 def locate_maze_board(rgb: Any, cols: int | None = None, rows: int | None = None) -> tuple[int, int, int, int]:
@@ -1091,10 +1147,19 @@ class IQOSMazeTracker:
             self.geometry_status = "held"
             return lock, "ok"
         if info.get("edge_cov", 0.0) < EDGE_MIN:
-            self._pending, self._pending_count = None, 0
-            self.geometry_status = "clipped"
-            return None, (f"Maze board is clipped: {cand.cols}x{cand.rows} lattice without a full wall "
-                          f"perimeter (capture region too small or board partly hidden)")
+            snap, snap_why = _snap_known_grid(cand, info)
+            if snap is not None:
+                # v19.5m2: the known-size board inside an over-wide lattice (stray panel-edge squares); continues
+                # through the unchanged accept / confirm path below
+                self.grid_snaps = getattr(self, "grid_snaps", 0) + 1
+                self.last_grid_snap = snap_why
+                cand = snap
+            else:
+                self._pending, self._pending_count = None, 0
+                self.geometry_status = "clipped"
+                self.clip_rejects = getattr(self, "clip_rejects", 0) + 1
+                return None, (f"Maze board is clipped: {cand.cols}x{cand.rows} lattice without a full wall "
+                              f"perimeter (capture region too small or board partly hidden)")
         if self._geometry is None or (self._geometry.cols, self._geometry.rows) == (cand.cols, cand.rows):
             self._accept(cand, img.shape, ts)
             return cand, "ok"
@@ -1122,7 +1187,7 @@ class IQOSMazeTracker:
     HIDDEN_MAX_S = 12.0
     HIDDEN_CELL_S = 0.19          # slowest live cell time (163 ms on 21x15) + margin
     HIDDEN_MIN_S = 0.25           # beyond the controller's 0.2 s transient grace
-    HIDDEN_MAX_OVERLAY = 32       # cells: pill / toast cover <= ~12; + banner zone (pill + toast <= ~28)
+    HIDDEN_MAX_OVERLAY = 20       # cells: pill / toast cover <= ~12 (v16.10; used 32 for the banner zone)
 
     # effect-label pill (top centre, on the perimeter row) / score toast (bottom centre). Measured on the v16.8 /
     # v16.10 recordings: the pill is 2.7-5.6 cells wide and 1.1-1.4 cells high,
@@ -1131,9 +1196,37 @@ class IQOSMazeTracker:
     # through the glow / fade and the player there is hidden. The banner zone keeps the wall memory (walls are static
     # within a layout), keeps remembered pellets, never counts as a layout change, and hides the player for R6.
     # Kill switches: EDGE_BANNER (zone), WALL_DEBOUNCE (single-frame wall flips outside the zone).
-    EDGE_BANNER = True
-    WALL_DEBOUNCE = True
+    EDGE_BANNER = False           # v19.5m2/m3: off = v16.10 vision (live v19.5: phantom row-1 pellets, early clears)
+    WALL_DEBOUNCE = True          # v19.5m3: on (v16.12): flame-shading phantom walls 0.55-1.92/min -> 0.17-0.20/min live
     WALL_FLIP_FRAMES = 3          # consecutive frames a remembered wall cell must read differently to flip
+
+    # v19.5m3 fix A (live rec 20261214T204735314Z L2 t=119.3-121.1, goldRush at (2,7)): before it expires an icon
+    # blinks; its dim phase reads for 2-3 frames (<= 0.18 s) as a WALL with no sprite on the icon cell (12
+    # walls_change events in 1.7 s). The wall reading dropped the icon from the pickup memory ("invalid") and closed
+    # the cell, so the planner fell back to "collect" from 1-2 cells away; 15 of the 17 diamonds that reached this
+    # state in ~100 Maze recordings were lost. ICON_BLINK_RESTORE (controller) only covers the 'H' (hazard) phase
+    # and WALL_DEBOUNCE only cells next to a sprite in the current frame. Here: an open cell that holds a
+    # remembered pickup last seen within ICON_WALL_HOLD_S and now reads as a NEW wall stays open, so the pickup memory
+    # keeps the icon (same kind) through the blink. The memory is not refreshed by such a frame: the icon is dropped
+    # as before when eaten (player on the cell) or unseen for longer than powerup_grace (expired).
+    ICON_WALL_HOLD = True         # kill switch: False = v16.12 (a blink wall frame drops the icon and closes the cell)
+    ICON_WALL_HOLD_S = 0.45       # = controller ICON_BLINK_S; powerup_grace (0.4 s) bounds it in practice
+
+    def _icon_blink_walls(self, walls, prev, ts):
+        """Fix A: keep a just-seen pickup cell open (not a new wall) through the icon's dim blink phase."""
+        mem = getattr(self, "_powerup_mem", None)
+        if not mem or prev is None or prev.shape != walls.shape:
+            return walls
+        rows, cols = walls.shape
+        hold = [(c, r) for (c, r), last in mem.items()
+                if 0 <= r < rows and 0 <= c < cols and walls[r, c] and not prev[r, c]
+                and 0.0 <= ts - last <= self.ICON_WALL_HOLD_S]
+        if hold:
+            walls = walls.copy()
+            for c, r in hold:
+                walls[r, c] = False
+            self.icon_wall_holds = getattr(self, "icon_wall_holds", 0) + len(hold)
+        return walls
 
     @staticmethod
     def _banner_zone(boxes, cols, rows) -> set:
@@ -1522,6 +1615,8 @@ class IQOSMazeTracker:
                     c, r = int(round(sp.center[0])), int(round(sp.center[1]))
                     near[max(0, r - 1):r + 2, max(0, c - 1):c + 2] = True
             walls = self._debounce_walls(walls, prev, seen & near)
+        if self.ICON_WALL_HOLD:
+            walls = self._icon_blink_walls(walls, prev, ts)
         self._wall_known = seen if known is None else (seen | known)
         self._walls = walls.copy()
         if walls.sum() < 0.15 * cols * rows:

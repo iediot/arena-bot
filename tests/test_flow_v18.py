@@ -4,6 +4,9 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from v18_pin import v18_strategy  # noqa: E402  (v19)
 from types import SimpleNamespace as NS
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -212,6 +215,25 @@ class EarlyFatal(unittest.TestCase):
         self.assertLess(self._dec().level, 3)        # a route with an early-fatal key (v17: robust 1)
 
 
+# v18.6 (flow_core SHORT_ROUTE_V18H / SHORT_ORDER_V18H, tests/test_flow_v18h.py): the route tests of this module check
+# the v18.5 route rules (cost search, survival floors, exit pick, pair order, food bank), so those switches are off here.
+_V18H_PINS = {"SHORT_ROUTE_V18H": False, "SHORT_ORDER_V18H": False}
+_v18h_saved = {}
+
+
+def setUpModule():
+    from arena_bot import flow_core as _fc
+    for _n, _v in _V18H_PINS.items():
+        _v18h_saved[_n] = getattr(_fc, _n)
+        setattr(_fc, _n, _v)
+
+
+def tearDownModule():
+    from arena_bot import flow_core as _fc
+    for _n, _v in _v18h_saved.items():
+        setattr(_fc, _n, _v)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -378,6 +400,7 @@ class LevelStart(unittest.TestCase):
         self.assertNotIn("Level start", self._dec().reason)
 
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class FatalNoWait(unittest.TestCase):
     """B1/B2: facing a fatal straight cell, a key in flight that cannot turn here and the still-head wait no longer
     block the escape turn."""

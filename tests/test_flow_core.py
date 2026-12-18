@@ -213,10 +213,14 @@ class Targets(unittest.TestCase):
         from arena_bot import flow_items as FI
         self._policy = (C.SCORE_POLICY_V18F, FI.SCORE_POLICY_V18F)
         C.SCORE_POLICY_V18F = FI.SCORE_POLICY_V18F = False
+        # v18.2 part B: lightning at any level, no banking, exit toward the food: pinned off (pre-v18 policy)
+        self._v18c = (C.SPEED_ANY_LEVEL_V18C, C.NO_BANK_V18C, C.EXIT_FOOD_V18C)
+        C.SPEED_ANY_LEVEL_V18C, C.NO_BANK_V18C, C.EXIT_FOOD_V18C = False, False, False
 
     def tearDown(self):
         from arena_bot import flow_items as FI
         C.SCORE_POLICY_V18F, FI.SCORE_POLICY_V18F = self._policy
+        C.SPEED_ANY_LEVEL_V18C, C.NO_BANK_V18C, C.EXIT_FOOD_V18C = self._v18c
 
     def test_triple_first(self):
         dec = FlowCore().decide(21, 14, self.snake, "r", food=[(12, 7)],
@@ -316,6 +320,25 @@ class Speed(unittest.TestCase):
             FlowCore().decide(21, 14, snake, "l", food=[food], items={(10, 0): ("triple", 8.0)})
             worst = max(worst, time.perf_counter() - t0)
         self.assertLess(worst, 0.030)
+
+
+# v18.6 (flow_core SHORT_ROUTE_V18H / SHORT_ORDER_V18H, tests/test_flow_v18h.py): the route tests of this module check
+# the v18.5 route rules (cost search, survival floors, exit pick, pair order, food bank), so those switches are off here.
+_V18H_PINS = {"SHORT_ROUTE_V18H": False, "SHORT_ORDER_V18H": False}
+_v18h_saved = {}
+
+
+def setUpModule():
+    from arena_bot import flow_core as _fc
+    for _n, _v in _V18H_PINS.items():
+        _v18h_saved[_n] = getattr(_fc, _n)
+        setattr(_fc, _n, _v)
+
+
+def tearDownModule():
+    from arena_bot import flow_core as _fc
+    for _n, _v in _v18h_saved.items():
+        setattr(_fc, _n, _v)
 
 
 if __name__ == "__main__":

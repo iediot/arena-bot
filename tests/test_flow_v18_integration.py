@@ -9,6 +9,9 @@ Each test drives the real recogniser and/or the real controller across a copy bo
 import os
 import sys
 import unittest
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from v18_pin import v18_strategy  # noqa: E402  (v19)
 from types import SimpleNamespace as NS
 
 os.environ.setdefault("ARENA_FLOW_TIMING_STORE", "0")
@@ -66,6 +69,7 @@ def run_then_freeze(n_moving=24, n_frozen=8, tick=0.15, dt=0.05):
     return c, flags, reasons, keys
 
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class FrozenDisplayEndToEnd(unittest.TestCase):
     """Recogniser C1 -> controller C1: identical images are flagged and the controller keeps steering from the
     virtual head (the turn toward the food at column 18 goes out during the freeze)."""
@@ -170,6 +174,7 @@ class ShrinkExpected(unittest.TestCase):
         self.assertFalse(tr._shrink_expected(20.5))
 
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class CoreWithV18Timing(unittest.TestCase):
     """flow_core (v18 score policy) decides inside the controller that runs the v18 timing (lead aim, Bayes
     latency): a scissors item near the head becomes the target (F2, any length) and keys are timed by the lead-aim
@@ -200,6 +205,8 @@ class CoreWithV18Timing(unittest.TestCase):
         self.assertIn(D.UP, [d.plan.direction for d in decs if d.plan is not None], [d.reason for d in decs])
 
     def test_helmet_never_the_target(self):
+        switch(self, flow_core, "HELMET_TARGET_V18C", False)     # v18.1 behaviour; v18.2 takes it (test_flow_v18c)
+        switch(self, flow_items, "HELMET_TARGET_V18C", False)
         c, decs = self._run("shield")
         self.assertNotEqual(getattr(c.flow_core_dec, "kind", None), "shield", [d.reason for d in decs])
 
@@ -210,6 +217,7 @@ class CoreWithV18Timing(unittest.TestCase):
         self.assertNotEqual(getattr(c.flow_core_dec, "kind", None), "shrink")
 
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class ChainedTurnHoldEscape(unittest.TestCase):
     """v18a B3 x v18 stale keys (scored sim, v18-final: 7 of 46 L2+ deaths): the first key of a chained pair landed
     late at the right wall, so the chained 'right' still in flight turns into the wall. B3 waited and the stale-key
@@ -241,6 +249,7 @@ class ChainedTurnHoldEscape(unittest.TestCase):
         self.assertEqual(self._run(), [(None, False), (None, False)])
 
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class FrozenEscapeTracked(unittest.TestCase):
     """C1 x timing (scored sim with display freezes): an escape key sent during a freeze is tracked against the
     virtual head, so it is not sent again every frame and the dead reckoning takes the turn."""
@@ -271,6 +280,7 @@ class FrozenEscapeTracked(unittest.TestCase):
         # the v18 behaviour (early "last free cell" key); v18.1 (3b) in test_flow_v18b.FrozenFixes
         switch(self, Controller, "FLOW_FROZEN_FIX_V18B", False)
         switch(self, Controller, "FLOW_FROZEN_ESCAPE_ONLY_V18B", False)
+        switch(self, Controller, "FLOW_LANDED_HEADING_V18D", False)   # v18.3: legacy freeze pattern (old forecast heading)
         keys = self._run()
         self.assertEqual(keys, [D.UP, D.RIGHT])
 
@@ -278,6 +288,8 @@ class FrozenEscapeTracked(unittest.TestCase):
         switch(self, Controller, "FLOW_FROZEN_TRACK_V18", False)
         switch(self, Controller, "FLOW_FROZEN_FIX_V18B", False)
         switch(self, Controller, "FLOW_FROZEN_ESCAPE_ONLY_V18B", False)
+        switch(self, Controller, "FLOW_FROZEN_ONE_KEY_V18C", False)   # v18.2 (1d): one key per freeze
+        switch(self, Controller, "FLOW_LANDED_HEADING_V18D", False)   # v18.3: legacy freeze pattern (old forecast heading)
         keys = self._run()
         self.assertGreater(keys.count(D.RIGHT), 1)
 

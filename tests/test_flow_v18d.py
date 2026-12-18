@@ -508,8 +508,8 @@ class KindHysteresis(unittest.TestCase):
 
     def test_flicker_is_held(self):
         self.assertEqual(self.run_kinds(["triple", "shrink", "triple", "shrink", "triple"]), ["triple"] * 5)
-        self.assertEqual(self.run_kinds(["speed", "freeze", "freeze", "freeze", "freeze"]),
-                         ["speed", "speed", "speed", "freeze", "freeze"])
+        h = iqos_flow.KIND_HYST                     # v18.3 FRAME_GUARDS_V18D: 5 frames at the 30 ms loop (v18.2: 3)
+        self.assertEqual(self.run_kinds(["speed"] + ["freeze"] * (h + 1)), ["speed"] * h + ["freeze"] * 2)
         with switch("KIND_HYST_V18", False):
             self.assertEqual(self.run_kinds(["triple", "shrink", "triple"]), ["triple", "shrink", "triple"])
 

@@ -23,6 +23,7 @@ Maze recovery (kind == "maze" only; Flow behaves exactly as before)
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 import time
 from .model import Direction, Plan
 from .planner import choose_move
@@ -36,6 +37,36 @@ class Decision:
     stop: bool = False
     retry: bool = False
     prekey: bool = False   # countdown pre-key (runtime recovery, no recognised state): send, never track
+    post_at: float | None = None   # v18.7 (Snake PRECISE_POST): monotonic time to post the key at (None: at once)
+
+# v18.4: the turn in flight acted one cell off its plan, into a bar, and
+# the server holds that fatal move for its ~300 ms grace. When the turn in flight is fatal from the stopped head,
+# straight on is free, the key is older than the learned latency and the head has not moved for
+# PENDING_ESCAPE_STILL_FRAMES frames (or the display is marked frozen), the straight key goes out once per hold; when
+# the head then moves on straight, the replaced turn is forgotten and the normal path plans again. Live v18.3 215105
+# and 230217 both died in such a hold while the bot waited for the turn's acknowledgement.
+PENDING_HOLD_ESCAPE_V18E=True
+PENDING_ESCAPE_STILL_FRAMES=2
+PENDING_ESCAPE_CELL_S=1.0       # no second escape at the same head cell within this time
+PENDING_ESCAPE_BACK_S=1.5       # the fired escape is followed this long for the handback
+# A turn planned to land PENDING_ESCAPE_AHEAD or more cells straight ahead of the stopped head has not acted yet: the
+# stop is a server stall or a display stop, not the hold of a turn that landed early (keys land at most a cell early).
+# Scored sim, clean (first v18e run): both escapes outside a real hold had the turn planned 2 cells ahead; one sent
+# the snake past its wall turn (seed 120, L2 wall death).
+PENDING_ESCAPE_AHEAD=2
+# A held move shows the head at rest where the client's glide ends: every live hold escape of v18.2-v18.3 (12 frames)
+# read progress -0.09 / -0.10, the sim's holds 0.0. A display freeze stops the picture anywhere in the glide while the
+# server moves on (scored sim, freeze condition, second v18e run: 6 of 16 escapes outside a hold, one followed by a
+# self death): no escape unless |progress| <= PENDING_ESCAPE_REST_PG.
+PENDING_ESCAPE_REST_PG=0.15
+# v18.6: the core's chained key pair went out checked only by
+# _flow_core_chain_ok. When the first key landed one cell late (key -> ack spikes of 260-318 ms), the chained key, sent
+# ~70 ms behind it, turned into the border: straight was a wall too, so the hold escape could not help (7 live v18.4
+# deaths, all at L5). With this switch the core's chained key is held (and planned after the first key's
+# acknowledgement) when "the first turn one cell late, then the chained turn" ends in a wall, obstacle or the body
+# (_flow_pair_late_ok); the non-core chain guards (_flow_chain_allowed: early and late landing) apply to it too; and
+# _flow_chain_late_safe no longer passes a chained key just because the cell beyond the turn is a wall.
+FLOW_CORE_PAIR_LATE_V18H=True
 
 class Controller:
     MAZE_REEVAL_S = 0.06        # min interval between parked re-evaluations
@@ -152,6 +183,16 @@ class Controller:
     def command_sent(self,direction,now=None):
         now=time.monotonic() if now is None else now
         self._defer_stale=None
+        if self.kind=='flow' and getattr(self,'_v198_pf',None) is not None:
+            self._v198_pf_sent(direction,now)
+        if self.kind=='flow':
+            self._v199_timed=None       # v19.9 B1 (b): any key sent supersedes the stored in-freeze escape
+        if self.kind=='flow' and self.OUTSIDE_INPUT_LOG_V196:
+            try:
+                self._v196_keys().append((now,{'up':'u','right':'r','down':'d','left':'l'}.get(
+                    getattr(direction,'value',direction),getattr(direction,'value',None))))
+            except Exception:
+                pass
         if self.kind=='maze' and self.state is not None:
             if self._retry_planned:
                 self.retry_budget-=1
@@ -187,15 +228,25 @@ class Controller:
         plan_ps,self._presend_plan=self._presend_plan,None
         plan_ch,self._chain_plan=getattr(self,'_chain_plan',None),None
         if self._flow_v2() and self.state is not None:
+            # v18.2 (3b, 3c): the turn-now / re-sent key really went out
+            fc,self._flow_fatal_cand=getattr(self,'_flow_fatal_cand',None),None
+            if fc is not None and fc[0] is direction:
+                self._flow_fatal_last=(direction,fc[1],now)
+            fr,self._flow_first_cand=getattr(self,'_flow_first_cand',None),None
+            if fr is not None and fr[0] is direction:
+                self._flow_first_resend=fr
             ch,self._flow_chain=getattr(self,'_flow_chain',None),None
             planned,self._flow_planned=getattr(self,'_flow_planned',None),None
             pp,self._flow_pair_plan=getattr(self,'_flow_pair_plan',None),None
+            ep,self._flow_exit_plan=getattr(self,'_flow_exit_plan',None),None
             if ch is not None and ch[0] is direction and self.timing.pending:
                 self.timing.chain_sent(direction,now,planned=ch[1])
                 self._flow_pair=None
+                self._flow_exit_pend=None
             else:
                 self.timing.command_sent(direction,self.state,now,planned=planned)
                 self._flow_pair=pp if pp is not None and pp[0] is direction else None
+                self._flow_exit_pend=ep if ep is not None and ep[0] is direction else None     # v18.3 (item 4)
             return
         if self.timing is not None and self.state is not None:
             if (plan_ch is not None and plan_ch['dir'] is direction and getattr(self.timing,'pending',False)
@@ -543,6 +594,34 @@ class Controller:
         observation = self.tracker.observe(frame, timestamp=now)
         return self._process_observation(observation,now,frame=frame)
 
+    # direct-v1: the state source. 'vision' (default): process(frame) as before, every
+    # path unchanged. 'script': the state comes from the page's own WebSocket messages (arena_bot/direct) and
+    # process_direct() answers with the same Decision type. Script mode never enters process()/_process_observation, so
+    # the tracker, FlowTiming (tick/phase/lead), HUD/OCR, length belief, freeze/jump handling and the acknowledgement
+    # waits are bypassed as a whole; only flow_simple.plan and the round policy (COMBO50/T10/PLAY_ON switches above)
+    # are shared. Flow only; Maze script mode builds maze.MazeState (direct/maze_state.py) but does not decide yet.
+    STATE_SOURCE='vision'
+
+    def direct_controller(self):
+        d=getattr(self,'_direct',None)
+        if d is None:
+            from .direct.flow_bot import DirectFlowController
+            d=self._direct=DirectFlowController(observes_outgoing=True)
+        return d
+
+    def process_direct(self,msg,now=None,outgoing=False):
+        """Script mode: one WebSocket message (dict) received at monotonic ``now``. Returns a Decision after a server
+        tick (plan.direction = the key to press now, None = no key) or None for messages that need no decision."""
+        now=time.monotonic() if now is None else now
+        d=self.direct_controller().on_message(msg,now,outgoing=outgoing)
+        if d is None:
+            return None
+        st=self.direct_controller().state
+        self.state=st.game_state(now)
+        names={'u':Direction.UP,'d':Direction.DOWN,'l':Direction.LEFT,'r':Direction.RIGHT}
+        path=tuple(d.plan.path) if d.plan is not None else ()
+        return Decision(Plan(names.get(d.key),path,d.reason),'script: '+d.reason,changed=d.key is not None)
+
     def replan_current(self,now=None):
         """Plan from the current recognized frame without observing it twice.
 
@@ -566,10 +645,31 @@ class Controller:
         state = observation.state
         self.state = state
         if state is None:
-            if self.kind=='flow' and self.FLOW_BLIND and self._flow_v2():
+            if self.kind=='flow':
+                self._v198_lost_t=now       # v19.8 FREEZE_KEYS_V198: no post-freeze key right after a board loss
+            if (self.kind=='flow' and self.PF_GATE_V199 and getattr(self,'_v199_timed',None) is not None
+                    and self._flow_v2()):
+                tm=self._v199_timed_due(now,None)       # v19.9 B1 (b): a board loss does not cancel the timed escape
+                if tm is not None:
+                    return self._flow_no_reverse(self._v199_send_timed(tm,now,False,None),self.state)
+            if self.kind=='flow' and self.FLOW_BLIND and self._flow_v2() and not self._v193_no_blind():
                 blind=self._flow_blind(observation,now)
                 if blind is not None:
                     return self._flow_no_reverse(blind,self.state)
+            if self.kind=='flow' and self.V192_FREEZE_HOLD and self._flow_v2():
+                # v19.2 (deaths.md class A): a board lost within V192_FREEZE_LOSS_S of a display freeze is the
+                # freeze's catch-up (the game ran on), not a game over: no suspend for V192_FREEZE_HOLD_S, so the same
+                # tracker re-reads the jumped snake by body continuity (iqos_flow.JUMP_PATH_V192); a fresh probe cannot
+                # order a coiled body and needs the settle time first
+                fz=getattr(self,'_v192_fz_t',None)
+                if fz is not None and now-fz<=self.V192_FREEZE_LOSS_S:
+                    l0=getattr(self,'_v192_loss_t',None)
+                    if l0 is None:
+                        l0=self._v192_loss_t=now
+                    if now-l0<=self.V192_FREEZE_HOLD_S:
+                        self.flow_v192_freeze_holds=getattr(self,'flow_v192_freeze_holds',0)+1
+                        return Decision(None,'Board lost after a display freeze; holding for the tracker ('
+                                        +observation.reason+')')
             transient=observation.reason.startswith(('orphan_body_ring','snake_snap','length_drop','temporal_jump','player not found','ambiguous player'))
             if self.transient_grace and self.last_snake and transient:
                 if self.uncertain_since is None:
@@ -578,6 +678,7 @@ class Controller:
                     return Decision(None,'Waiting for sprite transition; no input sent')
             return Decision(None,observation.reason,stop=True)
         self.uncertain_since=None
+        self._v192_loss_t=None
         if (self.FLOW_GAME_BOARD is not None and self._flow_v2() and state.width and state.height
                 and (state.width,state.height)!=self.FLOW_GAME_BOARD):
             # v17: the IQOS CLUB intro preview (21x13/15/17, its corner ornaments read as +50 items) and the
@@ -595,10 +696,16 @@ class Controller:
             self.state=state
         if (self.kind=='flow' and self.FLOW_FROZEN_V18A and getattr(state,'display_frozen',False)
                 and self._flow_v2()):
+            self._flow_fz_ep_s=max(getattr(self,'_flow_fz_ep_s',0.0),getattr(state,'frozen_s',0.0) or 0.0)
+            self._v192_fz_t=now         # v19.2 (V192_FREEZE_HOLD): the last frozen frame
             dec=self._flow_frozen(state,now)
             self._flow_was_frozen=True
             if dec is not None:
                 return self._flow_no_reverse(dec,self.state)
+        elif self.kind=='flow':
+            # v18.2 (1d, 1b): the display moves: the next freeze may send its own key; the held plan is void
+            self._flow_fz_key_t=None
+            self._flow_fz_held=None
         maze=self.kind=='maze'
         if maze:
             grid=self._geometry_key(state)
@@ -670,6 +777,9 @@ class Controller:
         if flow_v2 and self.FLOW_ACK_MEMORY_V18:
             state=self._flow_ack_memory_apply(state)
             self.state=state
+        if flow_v2 and self.FLOW_BODY_REBUILD_V18D:
+            state=self._flow_body_rebuild(state,now)
+            self.state=state
         pend0=getattr(self.timing,'_pending_dir',None) if flow_v2 else None
         if flow_v2:
             self._flow_v18a_switches()
@@ -678,16 +788,42 @@ class Controller:
                 # after a freeze 28 % late); this frame's move re-anchors it without a tick sample or a grade
                 if getattr(self,'_flow_was_frozen',False):
                     t=self.timing
+                    if self.POSTFREEZE_RESYNC_V194:
+                        self._v194_begin(state,now)     # v19.4: before the old phase is dropped (it dates the backlog)
+                    if self.FREEZE_ESCAPE_V195:
+                        self._v195_resume(now)          # v19.5: an in-freeze escape is the key in flight from here
+                    if self.FREEZE_KEYS_V198:
+                        self._v198_pf_start(state,now)  # v19.8: the post-freeze key window
                     t._arrival=t._prev_arrival=None
                     t._arrival_parts=None
                     t._planned=t._planned_k=None
                     self.flow_freeze_reanchors=getattr(self,'flow_freeze_reanchors',0)+1
+                    if self.FLOW_FZ_TICK_V18D and hasattr(t,'skip_tick_samples'):
+                        t.skip_tick_samples(self.FZ_TICK_SKIP_MOVES)     # v18.3 (C5): the catch-up moves
+                    if (self.FLOW_POST_FREEZE_V18C and state.snake
+                            and getattr(self,'_flow_fz_ep_s',0.0)>=self.POST_FREEZE_MIN_S):
+                        # v18.2 (timing #4a): this catch-up frame and the next move do not give a real anchor
+                        self._flow_pf_moves=self.POST_FREEZE_MOVES
+                        self._flow_dw_head,self._flow_dw_since=state.snake[0],now
+                        self.flow_post_freeze=getattr(self,'flow_post_freeze',0)+1
+                self._flow_fz_ep_s=0.0
                 self._flow_was_frozen=False
+            prov=getattr(self,'_flow_prov_a0',None)
+            if prov is not None:
+                # v18.3 (C6b): the blind provisional phase ends here: this frame re-anchors without a tick sample
+                t=self.timing                   # (any anchor since then, e.g. an assumed landing, derives from it)
+                t._arrival=t._prev_arrival=None
+                t._arrival_parts=None
+                self._flow_prov_a0=None
             try:
                 self.timing.set_board(state.width,state.height,self._flow_level(),now=now)
             except TypeError:       # timing doubles without ``now``
                 self.timing.set_board(state.width,state.height,self._flow_level())
             self.timing.observe(state,now,progress=self._flow_progress())
+            if getattr(self,'_v194',None) is not None:
+                self._v194_after_observe(state,now)
+            if getattr(self,'_v198_pf',None) is not None:
+                self._v198_pf_observe(state,now)
             self._flow_after_observe(state,pend0)
         elif self.timing is not None:
             self.timing.observe(state,now)
@@ -705,7 +841,12 @@ class Controller:
             if recovery is not None:
                 return recovery
         elif flow_v2 and self.timing.timed_out(now):
-            self._flow_ack_timeout(state)
+            if (self.FLOW_STILL_PENDING_V18I and self.last_snake is not None and state.snake
+                    and tuple(state.snake)==tuple(self.last_snake) and self._flow_still_pending(state,now)):
+                # v18.7: the head is still and the key in flight was sent before it stopped: not lost (a stall)
+                self.flow_still_no_timeout=getattr(self,'flow_still_no_timeout',0)+1
+            else:
+                self._flow_ack_timeout(state)
         elif self.timing is not None and self.timing.timed_out(now):
             return Decision(None,"Turn was not acknowledged; input stopped",stop=True)
         if flow_v2:
@@ -844,6 +985,8 @@ class Controller:
                 it.border=ShieldBorder()
             it.border.update(frame,now)
         picked=it.update(state,items,now)
+        if self.COMBO50_V196 or self.T10_SURVIVE_V196 or self.OUTSIDE_INPUT_LOG_V196:
+            self._v196_update(state,items,now,it)
         self._flow_picked=tuple(picked)
         self._flow_len_picked=tuple(picked)     # the score update consumes _flow_picked; the length estimate reads this
         if self.FLOW_SHRINK_EXPECT_V18 and 'shrink' in picked:
@@ -852,12 +995,25 @@ class Controller:
             if hasattr(trk,'expect_shrink_until'):
                 from .iqos_flow import SHRINK_PICKUP_S
                 trk.expect_shrink_until=max(getattr(trk,'expect_shrink_until',-1e9),now+SHRINK_PICKUP_S)
+        late=getattr(it,'late_pick_t',None) or {}
         for kind in picked:
             if kind=='speed':
                 factor,dur=speed_effect()
-                self.timing.expect_speed(factor,now,dur)
+                at=late.pop('speed',None)
+                if at is not None:
+                    # v18.7 (flow_items.LATE_TAKEN_V18I): confirmed when the lagging drawn head entered the cell;
+                    # the boost runs from the vanish frame and the anchor is left as it is
+                    self.flow_speed_late=getattr(self,'flow_speed_late',0)+1
+                    self.timing.expect_speed(factor,now,dur,head_on_item=None,picked_at=at)
+                    continue
+                # v18.2 lightning: is the drawn head already in the item cell (the anchor is then the pickup's move)?
+                cell=next((c for tt,k,c in reversed(getattr(it,'taken',()) or ()) if k=='speed'),None)
+                on=(state.snake[0]==tuple(cell)) if (cell is not None and state.snake) else None
+                self.timing.expect_speed(factor,now,dur,head_on_item=on)
             elif kind=='freeze':
-                self.timing.expect_freeze(now,EFFECT_S['freeze'])
+                at=late.pop('freeze',None)      # v18.7: a late-confirmed freeze runs from its vanish frame
+                self.timing.expect_freeze(now if at is None else at,EFFECT_S['freeze'])
+        late.clear()
         from .flow_items import planning_items
         items=planning_items(state,items,it,now)
         self.flow_items_seen=items
@@ -871,6 +1027,12 @@ class Controller:
         tick=(t.tick_ms or 0.0)/1000.0 if t is not None and getattr(t,'tick_ms',None) else None
         st=planning_state(state,items,getattr(self,'flow_item_tracker',None),now,wrap_ok=self.FLOW_HELMET_WRAP,
                           tick_s=tick)
+        if self.FLOW_PLAN_SPEED_V18C and items and self._flow_speed_any_level():
+            # v18.2: the core routes into the lightning at every level: the forecast must not see it as a wall (it
+            # returned None a few cells before the pickup and sent the fatal-cell turn early)
+            cells=frozenset(c for c,k in items.items() if k=='speed')&frozenset(st.obstacles)
+            if cells:
+                st=replace(st,obstacles=frozenset(st.obstacles)-cells)
         if self.FLOW_TAIL_GHOST:
             st=self._flow_drop_tail_ghost(st,items,now)
         if self.FLOW_TAIL_GHOST_V16:
@@ -1035,7 +1197,49 @@ class Controller:
                   # v18.1 timing follow-ups (flow_timing T1-T4)
                   'FLOW_TICK_LEARN_V18B':'TICK_LEARN_V18B','FLOW_TICK_SEED_V18B':'TICK_SEED_V18B',
                   'FLOW_BAYES_V18B':'BAYES_V18B','FLOW_LEAD_FIXED_V18B':'LEAD_FIXED_V18B',
-                  'FLOW_START_SEED_V18B':'START_SEED_V18B'}
+                  'FLOW_START_SEED_V18B':'START_SEED_V18B',
+                  # v18.2 (A) timing follow-ups
+                  'FLOW_CHAIN_ACK_V18C':'CHAIN_ACK_V18C','FLOW_LEAD_MIN_V18C':'LEAD_MIN_V18C',
+                  'FLOW_TICK_TABLE_V18C':'TICK_TABLE_V18C','FLOW_BAYES_PRIOR_V18C':'BAYES_PRIOR_V18C',
+                  # v18.2 (A) lightning timing (flow_timing SPEED_*_V18C; follow-up after part B)
+                  'FLOW_SPEED_ANCHOR_V18C':'SPEED_ANCHOR_V18C','FLOW_SPEED_GLIDE_V18C':'SPEED_GLIDE_V18C',
+                  'FLOW_SPEED_EXPIRY_V18C':'SPEED_EXPIRY_V18C','FLOW_SPEED_LEAD_V18C':'SPEED_LEAD_V18C',
+                  'FLOW_SPEED_GRADE_V18C':'SPEED_GRADE_V18C',
+                  # v18.3 (A): C5 tick guards, the 30 ms-loop chain gap (flow_timing *_V18D)
+                  'FLOW_FZ_TICK_V18D':'FZ_TICK_V18D','FLOW_CHAIN_MIN_GAP_V18D':'CHAIN_MIN_GAP_V18D','FLOW_TICK_FLOOR_V18D':'TICK_FLOOR_V18D',
+                  # v18.3 integration: the measured per-cell jitter for flow_core's lightning gate (timing_dict)
+                  'FLOW_CELL_JITTER_V18D':'CELL_JITTER_V18D',
+                  # v18.7 landing precision
+                  'FLOW_PHASE_FIT_V18I':'PHASE_FIT_V18I','FLOW_PRECISE_POST_V18I':'PRECISE_POST_V18I',
+                  'FLOW_LEAD_LEVEL_V18I':'LEAD_LEVEL_V18I',
+                  # v19.6 lightning end from the drawn cell interval (flow_timing SPEED_DETECT_V196)
+                  'SPEED_END_DETECT_V196':'SPEED_DETECT_V196',
+                  # v19.8 lightning end held while the drawn cells are still fast (flow_timing SPEED_HOLD_V198)
+                  'SPEED_END_HOLD_V198':'SPEED_HOLD_V198'}
+    # v19.6:
+    # the boost ends when a drawn cell interval shows the level's slow tick again (from 4.3 s after the pickup), else
+    # at flow_items.SPEED_EFFECT_V196_S (5.05 s; flow_items.SPEED_END_V196)
+    SPEED_END_DETECT_V196=True
+    # v19.8: at the timer's end the boost is held while the last two
+    # drawn cell intervals are still fast (flow_timing.SPEED_HOLD_V198, at most 1.0 s past the timer)
+    SPEED_END_HOLD_V198=False      # off: sim 100-149 40/50 on vs 45/50 off (early landings at the boost end 5 -> 92); 0.4 s cap 40/50
+    # v18.2 lightning (x1.43 for 5.5 s): the move into the item cell still takes the old tick; the drawn glide follows
+    # the client's lagging measuredInterval; the revert is timed from the pickup's arrival; keys keep their ms lead
+    FLOW_SPEED_ANCHOR_V18C=True
+    FLOW_SPEED_GLIDE_V18C=True
+    FLOW_SPEED_EXPIRY_V18C=True
+    # v18.3 (item 5): OFF. Truth harness: on,
+    # boosted landings 0.5-1.5 s after a pickup were 5.1 % early (off 2.7 %), 1.5-5.5 s 1.5 % (off 0.8 %); deaths within
+    # 5.5 s of a lightning 10 against 5, L2+ deaths 0.064 against 0.048/min. The higher lead_min sends keys whose lead
+    # tops latency + T (the seed-131 suspicion).
+    FLOW_SPEED_LEAD_V18C=False
+    FLOW_SPEED_GRADE_V18C=True      # landings in the first 8 ticks after a pickup / expiry: not graded (glide distorted)
+    FLOW_CHAIN_ACK_V18C=True        # timing #1: a promoted chained key waits L + 3 T for its ack (and for the overdue re-send)
+    # timing #3: lead_min 145 ms (was 125). OFF: in the scored sim it raised deaths (noisy 18 -> 26 L2+ deaths, clean 19 -> 22)
+    # and cost meals (18.9 -> 18.4/min) and triples; live timing.md section 4 expected late 6.0 -> 4.2 % (judge live first)
+    FLOW_LEAD_MIN_V18C=False
+    FLOW_TICK_TABLE_V18C=True       # timing #5: measured tick table, +-3 % seeds, only a steady-sample median saved
+    FLOW_BAYES_PRIOR_V18C=True      # timing #6: latency prior mean fixed at 105 ms, the saved latency not loaded
     FLOW_START_SEED_V18B=True       # follow-up 7: level start keeps the seed tick (routing.md M3, live 195618)
     FLOW_TICK_LEARN_V18B=True       # T1: tick samples from every move, WINDOW 15 (timing.md section 5)
     FLOW_TICK_SEED_V18B=True        # T2: no lightning tick saved; level change = tick event; seeds sanitised
@@ -1111,6 +1315,7 @@ class Controller:
         t=self.timing
         if not state.snake:
             return
+        self._flow_pending_escape_back(state,getattr(self,'_now',None) or 0.0)     # v18.4
         pend=getattr(t,'_pending_dir',None)
         if self.FLOW_ACK_MEMORY_V18 and pend0 is not None and pend is None and state.direction==pend0:
             self._flow_ack_mem=(pend0,state.snake[0])
@@ -1166,6 +1371,97 @@ class Controller:
             return None
         return cf[0]
 
+    def _flow_pending_escape(self,state,now,changed,frozen):
+        """v18.4 (PENDING_HOLD_ESCAPE_V18E): the straight key while the server holds the fatal move of the turn in
+        flight, or None. ``frozen``: the display is marked frozen (the head is already still on 2+ frames)."""
+        if not PENDING_HOLD_ESCAPE_V18E:
+            return None
+        t=self.timing
+        if (t is None or not getattr(t,'pending',False) or state is None or not state.snake
+                or state.direction is None):
+            self._flow_pe_still=None
+            return None
+        pd=t.pending_direction
+        if pd is None or pd in (state.direction,state.direction.opposite):
+            return None
+        head=state.snake[0]
+        ts=getattr(t,'_pending_time',None)
+        pp=getattr(self,'_flow_pe_plan',None)
+        if pp is None or pp[0]!=(pd,ts):
+            # the key's planned landing cell, kept: the timing forgets it once it sees a stall (flow_timing
+            # _stall_begin), which a held move also looks like
+            pp=self._flow_pe_plan=((pd,ts),getattr(t,'_planned',None))
+        pg=self._flow_progress()
+        key=(head,pg)
+        prev=getattr(self,'_flow_pe_still',None)
+        n=prev[1]+1 if prev is not None and prev[0]==key else 1
+        self._flow_pe_still=(key,n)
+        if not frozen and n<PENDING_ESCAPE_STILL_FRAMES:
+            return None
+        if pg is None or abs(pg)>PENDING_ESCAPE_REST_PG:
+            return None                 # stopped mid-glide: a display freeze, not a held move
+        if hasattr(t,'frozen') and t.frozen(now):
+            return None                 # a snowflake stops the snake, not a held move
+        if self._flow_level_over(now):
+            return None                 # the level clock ran out: the snake stops for the next level
+        if self._flow_free_turn(state,pd) or self._flow_straight_fatal(state):
+            return None
+        if ts is None or now-ts<max(0.0,(t.latency_ms or 0.0)/1000.0):
+            return None                 # the key may not have reached the server yet
+        if self.FLOW_CHAIN_MIN_GAP_V18D:
+            from .flow_timing import CHAIN_MIN_GAP_S
+            ch=getattr(t,'_chain',None)
+            last=max(ts,ch[1]) if ch is not None else ts
+            if now-last<CHAIN_MIN_GAP_S:
+                return None             # the last key's hold is not cut short (as chain_ready)
+        pl=getattr(t,'_planned',None) or pp[1]
+        if pl is not None:
+            c=head
+            for k in range(1,max(state.width,state.height)+1):
+                c=state.neighbor(c,state.direction)
+                if c is None:
+                    break
+                if c==pl:
+                    if k>=PENDING_ESCAPE_AHEAD:
+                        return None     # the turn is planned further on: it has not acted here
+                    break
+        mark=getattr(self,'_flow_pe_mark',None)
+        if mark is not None and (mark[1]==(pd,ts) or (mark[0]==head and now-mark[2]<PENDING_ESCAPE_CELL_S)):
+            return None                 # once per hold: one straight key per key in flight and per cell
+        self._flow_pe_mark=(head,(pd,ts),now)
+        self._flow_pe_fired=(pd,head,state.direction,now)
+        self._flow_escape_hold(now)     # no chained key behind the replaced turn
+        self.flow_pending_escapes=getattr(self,'flow_pending_escapes',0)+1
+        why=self._HOLD_ESCAPE+'the turn in flight is fatal at the stopped head: keep straight'
+        return self._issue(Plan(state.direction,(state.neighbor(head,state.direction),),why),why,changed,
+                           retry=True)  # retry: dispatch sends a key equal to the drawn heading
+
+    def _flow_pending_escape_back(self,state,now):
+        """v18.4: after a pending-turn hold escape the head moved on straight: the server took the straight key in
+        place of the turn, so the turn is no longer in flight (forgotten as lost) and the normal path plans again."""
+        f=getattr(self,'_flow_pe_fired',None)
+        if f is None or not state.snake:
+            return
+        pd,cell,hd,t0=f
+        if state.snake[0]==cell:
+            if now-t0>PENDING_ESCAPE_BACK_S:
+                self._flow_pe_fired=None
+            return
+        self._flow_pe_fired=None
+        t=self.timing
+        c=cell;on_line=False
+        for _ in range(3):
+            c=state.neighbor(c,hd)
+            if c is None:
+                break
+            if c==state.snake[0]:
+                on_line=True
+                break
+        if on_line and state.direction==hd and getattr(t,'_pending_dir',None) is pd:
+            t.note_lost()
+            self._flow_chain_flight=None
+            self.flow_pending_escape_backs=getattr(self,'flow_pending_escape_backs',0)+1
+
     def _flow_ack_timeout(self,state):
         if self.FLOW_ACK_VISIBLE_V18 and self._flow_turn_visible(state):
             # v18 (A9): the turn is on screen (live v17: 12 of 13 timeouts came after the turn was visible)
@@ -1175,11 +1471,32 @@ class Controller:
             self.timing._planned=self.timing._planned_k=None
             self._flow_ack_mem=(pd,state.snake[0])
             self.flow_visible_acks=getattr(self,'flow_visible_acks',0)+1
+        elif self.FLOW_UTURN_LOST_V18C and self._flow_pair_done(state):
+            # v18.2 (5): the chained turn of the pair is the drawn heading: both turns landed (a U-turn's first key is
+            # often never drawn), so this is no lost turn and no chained key is in flight
+            t=self.timing
+            t.clear_pending()
+            t.acknowledged+=1
+            t._chain=None
+            if hasattr(t,'_chained_planned'):
+                t._chained_planned=None
+            t._planned=t._planned_k=None
+            self._flow_ack_mem=(state.direction,state.snake[0])
+            self.flow_pair_acks=getattr(self,'flow_pair_acks',0)+1
         else:
             # The snake keeps moving: stopping input here is what drove it into walls in v1.
             self._flow_note_chain_flight()
             self.timing.note_lost()
             self.flow_lost_turns=getattr(self,'flow_lost_turns',0)+1
+
+    def _flow_pair_done(self,state):
+        """v18.2 (5): the first key of a pair timed out while the drawn heading is the chained key's (a turn of its
+        own, not the first key's direction nor its reverse)."""
+        t=self.timing
+        d1=getattr(t,'_pending_dir',None);ch=getattr(t,'_chain',None)
+        d2=ch[0] if ch is not None else None
+        return bool(d1 is not None and d2 is not None and state.snake and state.direction==d2
+                    and d2 not in (d1,d1.opposite))
 
     def _flow_turn_visible(self,state):
         t=self.timing
@@ -1205,10 +1522,26 @@ class Controller:
             from .flow_items import planning_state
             t=self.timing
             tick=(t.tick_ms or 0.0)/1000.0 if t is not None and getattr(t,'tick_ms',None) else None
-            return planning_state(state,items,getattr(self,'flow_item_tracker',None),getattr(self,'_now',None) or 0.0,
-                                  wrap_ok=self.FLOW_HELMET_WRAP,tick_s=tick)
+            view=planning_state(state,items,getattr(self,'flow_item_tracker',None),getattr(self,'_now',None) or 0.0,
+                                wrap_ok=self.FLOW_HELMET_WRAP,tick_s=tick)
         except Exception:
             return state
+        if self.FLOW_FATAL_ITEMS_V18C and items:
+            # v18.2: the lightning does not kill (the game removes it on the pickup): for the fatal-cell tests it is free
+            # also where the planner avoids it by policy (above level 2 in flow_items.harmless_kinds, while part B's core
+            # takes it at every level: sim 174/106/197 turned one cell early, into a bar). The snowflake stays a wall.
+            cells=frozenset(c for c,k in items.items() if k=='speed')&frozenset(view.obstacles)
+            if cells:
+                view=replace(view,obstacles=frozenset(view.obstacles)-cells)
+        return view
+
+    def _flow_speed_any_level(self):
+        """v18.2: the core takes the lightning at every level (part B's flow_core.SPEED_ANY_LEVEL_V18C; absent: False)."""
+        try:
+            from . import flow_core as _fc
+        except Exception:
+            return False
+        return bool(getattr(_fc,'SPEED_ANY_LEVEL_V18C',False))
 
     def _flow_straight_fatal(self,state,cells=1):
         """v18: one of the next ``cells`` cells straight ahead of the drawn head is a wall, bar or body cell."""
@@ -1247,8 +1580,24 @@ class Controller:
                     and last in (kept[0],kept[0].opposite)):
                 self.flow_fatal_sanity_blocked=getattr(self,'flow_fatal_sanity_blocked',0)+1
                 return None
+        held=self._flow_fatal_repeat(state,last,why,changed)
+        if held is not None:
+            return held
         self.flow_fatal_no_wait=getattr(self,'flow_fatal_no_wait',0)+1
         return self._issue(Plan(last,(state.neighbor(state.snake[0],last),),why),why,changed)
+
+    def _flow_fatal_repeat(self,state,d,why,changed):
+        """v18.2 (3c): a hold decision if the same turn-now key went out at this head cell less than L + 2 T ago, else
+        None (and the key is recorded as sent)."""
+        if not self.FLOW_FATAL_REPEAT_V18C or not state.snake:
+            return None
+        now=getattr(self,'_now',None) or 0.0
+        lk=getattr(self,'_flow_fatal_last',None)
+        if lk is not None and lk[0]==d and lk[1]==state.snake[0] and 0.0<=now-lk[2]<self._flow_l2t():
+            self.flow_fatal_repeat_held=getattr(self,'flow_fatal_repeat_held',0)+1
+            return Decision(None,f'{why} · repeat held (the same key went out {(now-lk[2])*1000:.0f} ms ago)',changed)
+        self._flow_fatal_cand=(d,state.snake[0])       # recorded when it is really sent (command_sent)
+        return None
 
     def _flow_short_heading(self,state):
         """v18: a two-cell snake whose neck is not behind the head's own last step takes the heading of that step. Live v17 151829: food
@@ -1275,28 +1624,204 @@ class Controller:
             return replace(state,snake=(head,behind),direction=mv)
         return state
 
-    def _flow_no_forecast(self,state,changed):
+    def _flow_no_forecast(self,state,changed,blind=False):
         last=self._flow_last_turn(state) if self.FLOW_WALL_LAST_KEY_V18 else None
         if last is not None:
             # v18: the server holds a fatal straight move until a turn key arrives (up to ~0.3 s), so a key sent
             # now still turns the snake in this cell. Stopping input here killed live v17 151829.
-            self.flow_wall_last_keys=getattr(self,'flow_wall_last_keys',0)+1
             why='Fatal cell ahead: turn now (the game holds the move for a key)'
+            held=self._flow_fatal_repeat(state,last,why,changed)
+            if held is not None:
+                return held
+            self.flow_wall_last_keys=getattr(self,'flow_wall_last_keys',0)+1
             return self._issue(Plan(last,(state.neighbor(state.snake[0],last),),why),why,changed)
+        if self.FLOW_NO_FORECAST_WALK_V18C and (not blind or (self.FLOW_BLIND_WALK_V18D and self._flow_blind_now)):
+            # (frozen frames keep their own guarded last-free-cell escape, FLOW_FROZEN_FIX_V18B 3b; v18.3 C6d: a board
+            # loss has none, so the walk turn, free at every walked cell from the last real head, goes there too)
+            dec=self._flow_walk_turn(state,changed)
+            if dec is not None:
+                return dec
+        if self.FLOW_NO_SUSPEND_V18D and not blind:
+            # v18.3 (C1): no suspend; the next frame's turn-now (fatal cell one ahead) acts inside the grace hold
+            self.flow_no_suspend=getattr(self,'flow_no_suspend',0)+1
+            return Decision(None,"No safe position inside estimated input-delay horizon; no key yet (no suspend)",changed)
         return Decision(None,"No safe position inside estimated input-delay horizon",changed,True)
 
-    def _flow_last_turn(self,state):
-        """v18: the straight cell ahead of the head is fatal (wall, bar or body, the tail included): the free
-        perpendicular turn with the most room, else None."""
-        if not state.snake:
+    # ---- v18.2 (A) survival switches
+    # 1a: the turn-now helper ranks free turns by (room, free straight run after the turn capped at TURN_RUN_CAP, the
+    #     core plans this turn at this cell); on an open board both turns reach the same component, and the room alone
+    #     left the choice to the Direction order (UP first): live 222557 and 230946 escaped up into the top wall.
+    FLOW_TURN_TIEBREAK_V18C=True
+    TURN_RUN_CAP=8
+    # 1b: a frozen-display escape takes the core's planned turn at that cell when it is free and roomy
+    FLOW_FROZEN_PLAN_FIRST_V18C=True
+    PLAN_FIRST_MAX_AGE_S=0.6
+    # 1c: FLOW_FROZEN_ESCAPE_ONLY_V18B lets a planned turn through whose turn cell is the cell where the dead-reckoned
+    #     head meets its fatal straight cell (the wall-timed turn is the escape; 222557 held its d at 484.176)
+    FLOW_FROZEN_WALL_TURN_V18C=True
+    # 1d: one dead-reckoned key per freeze: no second frozen key until the display moves or L + 2 T passed (230946: the
+    #     second and third keys were planned on a virtual head 1-2 cells behind the server; 222557's second never landed)
+    FLOW_FROZEN_ONE_KEY_V18C=True
+    # 1e: the dead reckoning walks on the planning view (harmless items are no walls: 230946's walk stopped before the
+    #     scissors at (18,2) and turned at (18,3) while the snake was at (18,1)), the scissors halve the snake and the
+    #     growing items grow it
+    FLOW_VH_ITEMS_V18C=True
+    # timing #4b: the virtual head moves at this fraction of the tick clock (heads moved a median 0.52 of the predicted
+    #     distance in the 80 live v18.1 freezes of 0.25 s or more); 1.0 = v18.1
+    FLOW_VH_SPEED_V18C=0.5
+    # 2: no forecast inside the horizon (the fatal cell is up to h + 1 cells ahead, the cell ahead free): walk to the
+    #    last free cell and send the roomiest turn that is free there and at every cell before it, now; the server's
+    #    grace hold takes a late key there (230502: "No safe position" suspend for the whole hold)
+    FLOW_NO_FORECAST_WALK_V18C=True
+    # 3a: phase unknown and the head on its cell for more than a tick (a display stall): plan one cell further and
+    #     send at once (225451: the d for (3,1) went out a frame late at slack 64 after a 180 ms stall)
+    FLOW_STALL_EXIT_V18C=True
+    # timing #4a: the first POST_FREEZE_MOVES moves after a freeze of POST_FREEZE_MIN_S or more are phase-unknown: route
+    #     turns are planned one cell further than the phase-unknown horizon and sent at once (14 of 25 first keys after
+    #     held freezes landed late); turns before a fatal straight cell keep the normal path
+    FLOW_POST_FREEZE_V18C=True
+    POST_FREEZE_MOVES=2
+    POST_FREEZE_MIN_S=0.1
+    # 3b: the straight cell is fatal and the key in flight turns here but is not on screen although it reached the
+    #     server (sent more than L ago): send it again now, once per cell (a dropped key is caught inside the grace
+    #     hold; the overdue re-send came at L + 1.5 T, the still-head one after 2 ticks, both after the hold)
+    FLOW_FATAL_FIRST_V18C=True
+    # 3c: a fatal turn-now key equal to the last one, at the same head cell, within L + 2 T is not sent again (bursts of
+    #     7-8 identical keys in 0.5 s: 224432 200.5 s, 225451 580.5 s)
+    FLOW_FATAL_REPEAT_V18C=True
+    # timing #2: a chained key whose lead a0 + (m + 2) T - now - delta is below lead_min is not chained; the turn is
+    #     planned after the acknowledgement (chained keys under 90 ms of lead: 26 of 27 landed late)
+    FLOW_CHAIN_LEAD_V18C=True
+    # 5: an acknowledgement timeout of the first key of a pair whose chained turn is the drawn heading is a completed
+    #    pair (a U-turn's first key is often never drawn), not a lost turn
+    FLOW_UTURN_LOST_V18C=True
+    # v18.2 (lightning follow-up): the core finds no legal move from the forecast state: the fix-2 walk turn (free at
+    # every walked cell, at the last free cell) is sent instead of stopping (sim v18c-B: 8 of the first 14 deaths
+    # after a lightning pickup were a stop with no key, "no legal move" / "No safe position")
+    FLOW_NO_PLAN_WALK_V18C=True
+    # v18.2 (lightning follow-up): the fatal-cell view (and the turn-now helper's straight test) treats the lightning
+    # as free; the controller's plan state too when the core takes the lightning at every level (part B)
+    # (v18.2 integration: flow_items.speed_target now follows flow_core.SPEED_ANY_LEVEL_V18C, so the plan state and the
+    # fatal view already free the lightning; these two stay as backstops, no-ops while that flag is on.)
+    FLOW_FATAL_ITEMS_V18C=True
+    FLOW_PLAN_SPEED_V18C=True
+    # v18.2 integration: the turn-now helper's turn options (_flow_turn_options: freeness, room, straight run) read the
+    # fatal-cell view's obstacles (items the core may enter are free) with solid walls, as the core plans. Before, they
+    # read the raw state: on frozen frames (_flow_last_good is the raw state) a turn into a lightning, helmet or score
+    # item cell was "not free" while the straight test said the cell ahead was free.
+    FLOW_TURN_VIEW_V18C=True
+
+    # ---- v18.3 (A) controller and perception switches. Each ships ON unless noted.
+    # C1: no runtime suspend on a recognised, moving board: "No safe position inside estimated input-delay horizon" and
+    #     the core's "no legal move" become a no-key decision (the runtime's suspend dropped the controller, its tick
+    #     phase and its pending keys for 0.3-1 s; the next frames' turn-now / walk turn act inside the server's grace
+    #     hold instead). Live 112317, 101030, 102233, 110559, 111541 (v18.2b); 084752, 085654 (v18.1).
+    FLOW_NO_SUSPEND_V18D=True
+    # C4: no overdue re-send of the key in flight while a chained key is queued behind it (the game ran u, l, u: the
+    #     re-sent key fired after the chained one; live 111541, v18.1 091302); after OVERDUE_CHAIN_TICKS it may go
+    FLOW_OVERDUE_CHAIN_V18D=True
+    OVERDUE_CHAIN_TICKS=3.0
+    # C5: after a display freeze the catch-up frames move one cell per frame: no tick samples for FZ_TICK_SKIP_MOVES
+    #     moves, and no sample below the level's measured tick / 1.2 (/ 1.43 more while boosted) (live 101030: 100 ms
+    #     against 165 real; 112549: 102 against 156). flow_timing FZ_TICK_V18D / TICK_FLOOR_V18D.
+    FLOW_FZ_TICK_V18D=True
+    # OFF: the one-sided floor rejects the low tail of the noisy per-move samples and biases the tick up (death replays:
+    # median tick 159 vs 150 ms, learned latency 112 vs 96 ms); the post-freeze skip alone holds 101030 / 112549 at 160
+    FLOW_TICK_FLOOR_V18D=False
+    FZ_TICK_SKIP_MOVES=4
+    # C6a: after a board loss the tracked body can be a short head chain with the rest of the rings read as obstacles
+    #      (live 093147: n = 9 against a real 47; the turn-now helper then picked a pocket walled by its own body). The
+    #      body is rebuilt from the last complete body: the new chain, then the old body's cells from where the chain
+    #      meets it, as long as each is still drawn (an obstacle cell) and adjacent to the previous one.
+    FLOW_BODY_REBUILD_V18D=True
+    BODY_MEM_S=3.0
+    # C6b: a board loss right after a freeze (the phase was just reset) suspended the runtime for the whole loss (live
+    #      113129: 1.0 s, the snake ran into the top wall). Blind dead reckoning takes a provisional phase from the last
+    #      recognised frame's head progress.
+    FLOW_BLIND_PHASE_V18D=True
+    # C6c: 'missing_head' / 'ambiguous_head' losses are blind-reckoned too, but only when the head moved within
+    #      STILL_HEAD_TICKS of the last recognised frame ('missing_head' is also the red dead snake at every round end;
+    #      a dead snake stands still ~0.9 s first). Live 093147 (0.84 s suspend after a freeze escape).
+    FLOW_BLIND_HEAD_V18D=True
+    # C6d: on a board-loss (blind) frame with a fatal cell inside the horizon, the v18.2 walk turn (free at every walked
+    #      cell, so an early landing is safe too) is sent; before, blind frames had no escape at all (live 100458: 1.2 s
+    #      loss after a freeze, "No safe position" then the runtime suspend, into a bar)
+    FLOW_BLIND_WALK_V18D=True
+    # 30 ms loop (pacing FAST_FLOW_LOOP_V18D): a chained key waits >= 50 ms after the first (flow_timing chain_ready)
+    FLOW_CHAIN_MIN_GAP_V18D=True
+    # the state after a pending turn assumed landed (frozen display, board loss) is marked turn_seen, so the forecast
+    # runs along the new heading (v18.2 forecast the old heading from the neck: no key while frozen, into the wall)
+    FLOW_LANDED_HEADING_V18D=True
+    # v18.3 integration: FlowTiming.cell_jitter_ms (median |raw - smoothed| per-cell arrival over the last 30 steady
+    # cells) feeds flow_core's lightning gate through timing_dict; off = the core's estimate from the tick samples
+    FLOW_CELL_JITTER_V18D=True
+    # v18.7: the tick phase from the last cells and the level's server tick, timed keys
+    # posted at their exact lead target (the app holds the post until Decision.post_at), per-level open lead target
+    FLOW_PHASE_FIT_V18I=True
+    # precise post: off by default. The live landing model gives -0.3 pt on top of the phase fit, but the scored sim
+    # lands 1 % more turns early with it (unexplained); kept for a live A/B
+    FLOW_PRECISE_POST_V18I=False
+    FLOW_LEAD_LEVEL_V18I=True
+    _flow_blind_now=False
+    # C2: the turn-now helper ranks tail-safe turns first (time-aware: the planner's tail test after the turn), then
+    #     the core's planned turn at this cell among tail-safe ones, then v18.2's (room, run, planned). Never a turn
+    #     into room that loses the tail when another turn keeps it (live 093147, v18.1 090825).
+    FLOW_TURN_TAIL_V18D=True
+    # C3: a display freeze's escape-only rule also lets a planned (non-chained) timed turn out when going straight past
+    #     its turn cell loses the tail or meets a fatal cell within 3 cells (pocket-timed; v18.2 1c covered only the
+    #     wall-timed case). Live 114029, 104813, 105603, 112549.
+    FLOW_FROZEN_POCKET_V18D=True
+    # Item 4 (ordering.md section 5): the turn out of a picked target is exempt from the FLOW_TARGET_FIRST hold when an
+    #     early landing there is safe (the core's exit_move.early_safe, else the controller's early check), except for
+    #     triples; in the chained path the key cannot act before the target cell (the game queues it behind the turn
+    #     into the target), so only the triple keeps the hold there. The core's exit_move (part B, PICKUP_EXIT_V18D) is
+    #     chained with the turn into the target when the core's decision from the chain forecast has no turn.
+    # OFF (scored sim, noisy, seeds 100-199): self deaths 26 vs 19 with it off, L5 finished 33 vs 36 (score +0.8M median,
+    # 10 triples 66 vs 61). Survival first: kept behind the switch for a live trial
+    FLOW_EXIT_TURN_V18D=False
+
+    def _flow_l2t(self):
+        t=self.timing
+        T=((t.tick_ms if t is not None else None) or 190.0)/1000.0
+        L=max(0.0,((t.latency_ms if t is not None else None) or 0.0)/1000.0)
+        return L+2.0*T
+
+    def _flow_planned_dir_at(self,cell,max_age=None):
+        """v18.2 (1a/1b): the direction the core plans to turn at ``cell`` (its key schedule, or the planned turn the
+        escape-only rule held during this freeze), else None. ``max_age``: only a core decision at most that old."""
+        if cell is None:
             return None
+        held=getattr(self,'_flow_fz_held',None)
+        if held is not None and held[1]==cell:
+            return held[0]
+        cd=getattr(self,'flow_core_dec',None)
+        if cd is None:
+            return None
+        if max_age is not None:
+            t0=getattr(self,'_flow_core_dec_t',None);now=getattr(self,'_now',None)
+            if t0 is None or now is None or now-t0>max_age:
+                return None
+        try:
+            for k in list(getattr(cd,'keys',None) or ())[:4]:
+                if tuple(k[0])==tuple(cell):
+                    return self._CORE_DIR.get(k[1])
+        except Exception:
+            return None
+        return None
+
+    def _flow_turn_options(self,state):
+        """[(rank, direction)] of the free perpendicular turns at the head, in Direction order. The rank is the
+        flood-fill room, with 1a (FLOW_TURN_TIEBREAK_V18C) then the straight run after the turn and the planned turn."""
+        if not state.snake or state.direction is None:
+            return []
         head=state.snake[0];hd=state.direction
         body=set(state.snake)
+        obs=self._flow_fatal_view(state).obstacles if self.FLOW_TURN_VIEW_V18C else state.obstacles
         def free(c):
-            return c is not None and c not in state.obstacles and c not in body
-        if free(state.neighbor(head,hd)):
-            return None
-        best=None
+            return c is not None and c not in obs and c not in body
+        tb=self.FLOW_TURN_TIEBREAK_V18C
+        planned=self._flow_planned_dir_at(head) if tb else None
+        out=[]
         for d in Direction:
             if d==hd or d==hd.opposite:
                 continue
@@ -1310,9 +1835,203 @@ class Controller:
                     y=state.neighbor(x,dd)
                     if free(y) and y not in seen:
                         seen.add(y);todo.append(y)
-            if best is None or len(seen)>best[0]:
-                best=(len(seen),d)
+            if tb:
+                run=0;x=c
+                while run<self.TURN_RUN_CAP and free(x):
+                    run+=1;x=state.neighbor(x,d)
+                out.append(((len(seen),run,int(d==planned)),d))
+            else:
+                out.append(((len(seen),),d))
+        return out
+
+    def _flow_last_turn(self,state):
+        """v18: the straight cell ahead of the head is fatal (wall, bar or body, the tail included): the free
+        perpendicular turn with the most room (v18.2 1a: then the longest straight run, then the planned turn), else
+        None. Ties keep the Direction order."""
+        if not state.snake:
+            return None
+        head=state.snake[0];hd=state.direction
+        c=state.neighbor(head,hd)
+        obs=self._flow_fatal_view(state).obstacles if self.FLOW_FATAL_ITEMS_V18C else state.obstacles
+        if c is not None and c not in obs and c not in set(state.snake):
+            return None
+        best=None
+        for rank,d in self._flow_turn_options(state):
+            rank=self._flow_turn_key(state,rank,d)
+            if best is None or rank>best[0]:
+                best=(rank,d)
         return best[1] if best else None
+
+    def _flow_turn_key(self,state,rank,d):
+        """v18.3 (C2): the turn-now rank with (tail kept after the turn, the core's planned turn and the tail kept) in
+        front of v18.2's (room, run, planned)."""
+        if not self.FLOW_TURN_TAIL_V18D:
+            return rank
+        ok=self._flow_turn_tail_ok(state,d)
+        planned=bool(state.snake and self._flow_planned_dir_at(state.snake[0],max_age=self.PLAN_FIRST_MAX_AGE_S)==d)
+        return (int(ok),int(ok and planned))+tuple(rank)
+
+    def _flow_turn_tail_ok(self,state,d):
+        """v18.3 (C2): after turning ``d`` at the head the time-aware search still reaches the body (the tail)."""
+        try:
+            from .planner import _grid_of
+            view=self._flow_fatal_view(state) if self.FLOW_TURN_VIEW_V18C else state
+            if not view.snake:
+                return False
+            return bool(self._flow_tail_ok(_grid_of(view),tuple(view.snake),self._flow_p0(),frozenset(view.food),d))
+        except Exception:
+            return False
+
+    def _flow_dr_step(self,cur,pending):
+        """v18.2 (1e): one straight tick of the dead reckoning: (state, pending growth), or None (fatal). On the planning
+        view (harmless items are no walls), the scissors halve the snake, the growing items grow it like food."""
+        from .planner import advance as _adv
+        if not self.FLOW_VH_ITEMS_V18C:
+            res=_adv(cur,cur.direction,growth=1,pending=pending)
+            if res is None:
+                return None
+            body,pending,ate=res
+            return replace(cur,snake=body,food=cur.food-{body[0]} if ate else cur.food),pending
+        view=self._flow_fatal_view(cur)
+        nxt=view.neighbor(view.snake[0],view.direction) if view.snake and view.direction is not None else None
+        if nxt is None:
+            return None
+        items=getattr(self,'flow_items_seen',None) or {}
+        kind=items.get(nxt)
+        grow=kind in self.VANISHED_KINDS and nxt not in view.obstacles
+        base=replace(view,food=frozenset(view.food)|{nxt}) if grow else view
+        res=_adv(base,view.direction,growth=1,pending=pending)
+        if res is None:
+            return None
+        body,pending,ate=res
+        if kind=='shrink' and nxt not in view.obstacles:
+            body=tuple(body[:max(1,len(body)//2)]);pending=0
+            self.flow_vh_shrinks=getattr(self,'flow_vh_shrinks',0)+1
+        obs=frozenset(cur.obstacles)-{nxt} if kind is not None else cur.obstacles
+        return replace(cur,snake=tuple(body),obstacles=obs,food=frozenset(cur.food)-{body[0]}),pending
+
+    def _flow_wall_cell(self,st,limit=12):
+        """v18.2 (1c): the cell where the head, going straight from ``st``, first faces a fatal straight cell (None)."""
+        if not st.snake or st.direction is None:
+            return None
+        cur=st;pending=0
+        for _ in range(limit):
+            if self._flow_straight_fatal(cur):
+                return cur.snake[0]
+            r=self._flow_dr_step(cur,pending)
+            if r is None:
+                return cur.snake[0]
+            cur,pending=r
+        return None
+
+    def _flow_state_at(self,st,cell,limit=12):
+        """v18.3 (C3): ``st`` dead-reckoned straight on until its head is ``cell`` (None if it never gets there)."""
+        cur=st;pending=0
+        for _ in range(limit):
+            if cur.snake and cur.snake[0]==cell:
+                return cur
+            r=self._flow_dr_step(cur,pending)
+            if r is None:
+                return None
+            cur,pending=r
+        return cur if cur.snake and cur.snake[0]==cell else None
+
+    def _flow_pocket_timed(self,st,cell,turn):
+        """v18.3 (C3): the planned ``turn`` at ``cell`` is an escape: going straight past ``cell`` meets a fatal cell
+        within 3 cells or loses the tail, while the turn itself is free there."""
+        if cell is None or turn is None or not st.snake or st.direction is None:
+            return False
+        s2=self._flow_state_at(st,cell)
+        if s2 is None or s2.direction is None or turn in (s2.direction,s2.direction.opposite):
+            return False
+        if not self._flow_free_turn(s2,turn):
+            return False
+        if self._flow_wall_cell(s2,limit=3) is not None:
+            return True
+        try:
+            from .planner import _grid_of
+            view=self._flow_fatal_view(s2)
+            return not self._flow_tail_ok(_grid_of(view),tuple(view.snake),self._flow_p0(),frozenset(view.food),
+                                          view.direction)
+        except Exception:
+            return False
+
+    def _flow_walk_turn(self,state,changed):
+        """v18.2 (2): the fatal cell is a few cells ahead: the roomiest turn free at the last free cell and at every cell
+        before it (an early landing is safe too), sent now; None if there is none."""
+        if not state.snake or state.direction is None:
+            return None
+        h=getattr(self,'_flow_h',None)
+        h=1 if h is None else int(h)
+        cur=state;pending=0;cells=[]
+        for _ in range(max(1,h)+1):
+            if self._flow_straight_fatal(cur):
+                break
+            r=self._flow_dr_step(cur,pending)
+            if r is None:
+                break
+            cur,pending=r;cells.append(cur)
+        if not cells or not self._flow_straight_fatal(cur):
+            return None
+        check=([state] if h<=0 else [])+cells
+        best=None
+        for rank,d in self._flow_turn_options(cur):
+            rank=self._flow_turn_key(cur,rank,d)        # v18.3 (C2)
+            if all(self._flow_free_turn(c,d) for c in check) and (best is None or rank>best[0]):
+                best=(rank,d)
+        if best is None:
+            return None
+        d=best[1]
+        self.flow_walk_turns=getattr(self,'flow_walk_turns',0)+1
+        self._flow_planned=cur.snake[0]
+        why=f'Fatal cell ahead past {cur.snake[0]}: turn there now (the game holds a late key)'
+        return self._issue(Plan(d,(cur.neighbor(cur.snake[0],d),),why),why,changed)
+
+    def _flow_fz_blocked(self,now):
+        """v18.2 (1d): a frozen key already went out in this freeze less than L + 2 T ago."""
+        k=getattr(self,'_flow_fz_key_t',None)
+        return bool(self.FLOW_FROZEN_ONE_KEY_V18C and k is not None and now-k<self._flow_l2t())
+
+    def _flow_fz_mark(self,now):
+        self._flow_fz_key_t=now
+
+    def _flow_phase_stale(self,state,now):
+        """v18.2 (3a, timing #4a): why the tick phase is not to be trusted on this frame, or None."""
+        t=self.timing
+        if self.FLOW_POST_FREEZE_V18C and getattr(self,'_flow_pf_moves',0)>0:
+            return 'after a freeze'
+        if (self.FLOW_STALL_EXIT_V18C and getattr(t,'_arrival',1.0) is None and getattr(self,'_flow_seen_move',False)
+                and not getattr(t,'stall_active',False) and len(state.snake)>2):
+            since=getattr(self,'_flow_dw_since',None)
+            T=(t.tick_ms or 190.0)/1000.0
+            if since is not None and getattr(self,'_flow_dw_head',None)==state.snake[0] and now-since>T:
+                return 'after a stall'
+        return None
+
+    def _flow_chain_lead_low(self,state,now):
+        """v18.2 (timing #2): the chained key sent now would have less lead than lead_min."""
+        if not self.FLOW_CHAIN_LEAD_V18C or not state.snake or state.direction is None:
+            return False
+        t=self.timing
+        a0=getattr(t,'_arrival',None);planned=getattr(t,'_planned',None)
+        if a0 is None or planned is None or not hasattr(t,'lead_min_ms'):
+            return False
+        m=None;c=state.snake[0]
+        for i in range(12):
+            if c==planned:
+                m=i;break
+            c=state.neighbor(c,state.direction)
+            if c is None:
+                break
+        if m is None:
+            return False
+        T=(t.tick_ms or 190.0)/1000.0
+        delta=(getattr(t,'_delta_ms',None) or 34.0)/1000.0
+        lead=(a0+(m+2)*T-now-delta)*1000.0
+        if lead<t.lead_min_ms():
+            self.flow_chain_lead_low=getattr(self,'flow_chain_lead_low',0)+1
+            return True
+        return False
 
     def _flow_level(self):
         hint=getattr(self,'flow_hud_hint',None) or {}
@@ -1347,15 +2066,14 @@ class Controller:
         self._flow_vh_cells=0       # v18.1: cells the virtual head is ahead of the last real head
         if a0 is None or T<=0 or not st.snake:
             return st
-        k=int(max(0.0,(now-(a0+0.75*T))/T))
-        from .planner import advance as _adv
+        speed=float(self.FLOW_VH_SPEED_V18C or 1.0)     # v18.2 (timing #4b)
+        k=int(max(0.0,speed*(now-(a0+0.75*T))/T))
         cur=st;pending=0
         for _ in range(min(k,12)):
-            res=_adv(cur,cur.direction,growth=1,pending=pending)
-            if res is None:
+            r=self._flow_dr_step(cur,pending)          # v18.2 (1e): items on the path
+            if r is None:
                 break
-            body,pending,ate=res
-            cur=replace(cur,snake=body,food=cur.food-{body[0]} if ate else cur.food)
+            cur,pending=r
             self._flow_vh_cells+=1
         return cur
 
@@ -1363,11 +2081,30 @@ class Controller:
         """The escape turn at the virtual head, preferring one that is also free at the last real head (safe
         whether the server moved on or stalled)."""
         best=self._flow_last_turn(vh)
+        if self.FLOW_FROZEN_PLAN_FIRST_V18C and best is not None and vh.snake:
+            # v18.2 (1b): the core's planned turn at this cell, when free and roomy (222557: the route's d into open
+            # board, not the u toward the top wall)
+            pd=self._flow_planned_dir_at(vh.snake[0],max_age=self.PLAN_FIRST_MAX_AGE_S)
+            if pd is not None and pd!=best and pd not in (vh.direction,vh.direction.opposite):
+                opts={d:r for r,d in self._flow_turn_options(vh)}
+                if (pd in opts and opts[pd][0]>=min(len(vh.snake)+2,max(r[0] for r in opts.values()))
+                        and (not self.FLOW_TURN_TAIL_V18D or self._flow_turn_tail_ok(vh,pd)
+                             or not self._flow_turn_tail_ok(vh,best))):
+                    self.flow_frozen_plan_first=getattr(self,'flow_frozen_plan_first',0)+1
+                    return pd
         if best is None or not st.snake or self._flow_free_turn(st,best) or st.direction is not vh.direction:
             return best
+        runs={d:r[1] for r,d in self._flow_turn_options(vh) if len(r)>1} if self.FLOW_TURN_TIEBREAK_V18C else {}
         for d in Direction:
             if d not in (best,vh.direction,vh.direction.opposite) and self._flow_free_turn(vh,d) and \
                     self._flow_free_turn(st,d):
+                if runs and runs.get(d,0)<min(3,runs.get(best,0)):
+                    # v18.2 (1a): not a 1-2 cell run into a corner for a turn that is also free at the old head
+                    self.flow_frozen_short_alt=getattr(self,'flow_frozen_short_alt',0)+1
+                    continue
+                if (self.FLOW_TURN_TAIL_V18D and not self._flow_turn_tail_ok(vh,d)
+                        and self._flow_turn_tail_ok(vh,best)):
+                    continue                # v18.3 (C2): not a turn that loses the tail for one that keeps it
                 return d
         return best
 
@@ -1404,7 +2141,16 @@ class Controller:
             return False
         T=(t.tick_ms or 190.0)/1000.0
         L=max(0.0,(t.latency_ms or 0.0)/1000.0)
-        return now-ts>L+self.FATAL_OVERDUE_TICKS*T
+        ticks=self.FATAL_OVERDUE_TICKS
+        if self.FLOW_CHAIN_ACK_V18C and hasattr(t,'pending_promoted') and t.pending_promoted():
+            from .flow_timing import CHAIN_ACK_TICKS
+            ticks=max(ticks,CHAIN_ACK_TICKS)          # v18.2 (timing #1): the promoted chained key's own clock
+        if self.FLOW_OVERDUE_CHAIN_V18D and getattr(t,'_chain',None) is not None:
+            # v18.3 (C4): a chained key is queued behind the key in flight: a re-send would act after it (live 111541)
+            if now-ts<=L+max(ticks,self.OVERDUE_CHAIN_TICKS)*T:
+                self.flow_overdue_chain_held=getattr(self,'flow_overdue_chain_held',0)+1
+                return False
+        return now-ts>L+ticks*T
 
     def _flow_escape_hold(self,now):
         """v18.1 (3c): hold chained keys until one tick after the escape key lands; drop the stale chained key."""
@@ -1421,12 +2167,19 @@ class Controller:
         return self.FLOW_FROZEN_FIX_V18B and now<getattr(self,'_flow_chain_hold_until',-1e9)
 
     def _flow_frozen(self,state,now):
+        if self.FLOW_SIMPLE_V19:
+            return self._flow_simple_frozen(state,now)
         last=getattr(self,'_flow_last_good',None)
         t=self.timing
         # identical frames also come before the first move of a level (length 1), on death frames and in a real
         # server stall: dead-reckon only once the snake has been seen moving since the level/round start
         if not getattr(self,'_flow_seen_move',False) or len(state.snake)<=1:
             return None
+        if t is not None and t.pending:
+            # v18.4 (PENDING_HOLD_ESCAPE_V18E): before the turn in flight is assumed landed where it was planned
+            dec=self._flow_pending_escape(state,now,False,True)
+            if dec is not None:
+                return dec
         fs=getattr(state,'frozen_s',0.0) or 0.0
         if (last is None or fs>self.FROZEN_SURVIVE_S or not getattr(t,'phase_known',False)
                 or t.frozen(now) or now-last[1]>self.FROZEN_SURVIVE_S+0.3):
@@ -1444,9 +2197,11 @@ class Controller:
                 dec=self._flow_fatal_turn(st,False,'Display frozen · fatal cell ahead of the last real head: turn now',
                                           allow_pending=overdue)
                 if dec is not None:
-                    self.flow_frozen_escapes=getattr(self,'flow_frozen_escapes',0)+1
-                    self._flow_planned=st.snake[0]
-                    self._flow_escape_hold(now)
+                    if dec.plan is not None and dec.plan.direction is not None:
+                        self.flow_frozen_escapes=getattr(self,'flow_frozen_escapes',0)+1
+                        self._flow_planned=st.snake[0]
+                        self._flow_escape_hold(now)
+                        self._flow_fz_mark(now)
                     return dec
         if t.pending:
             landed=self._flow_assume_landed(st,now)
@@ -1460,6 +2215,9 @@ class Controller:
             chained=None                # 3d: no first key in flight: the chained key is from an abandoned route
         if self._flow_straight_fatal(vh) and not self._flow_free_turn(vh,pend) and not self._flow_free_turn(
                 vh,chained):
+            if self._flow_fz_blocked(now):
+                self.flow_frozen_one_key=getattr(self,'flow_frozen_one_key',0)+1
+                return Decision(None,'Display frozen · one key per freeze: no second dead-reckoned key',False)
             last_turn=self._flow_frozen_turn(vh,st)
             if last_turn is not None and last_turn!=pend:
                 why='Display frozen · fatal cell ahead of the virtual head: turn now'
@@ -1468,6 +2226,7 @@ class Controller:
                     self.state=vh;self._flow_planned=vh.snake[0]
                 if fix:
                     self._flow_escape_hold(now)
+                self._flow_fz_mark(now)
                 return self._issue(Plan(last_turn,(vh.neighbor(vh.snake[0],last_turn),),why),why,False)
         if survive:
             # the dead reckoning is too old to chase targets: keep the snake alive only
@@ -1477,16 +2236,14 @@ class Controller:
         if dec.plan is None or dec.plan.direction is None:
             if 'No safe' in (dec.reason or '') or dec.stop:
                 # the key's landing cell is past a fatal cell: turn where the virtual head meets it
-                from .planner import advance as _adv
                 cur=vh;pending=0;walked=0
                 for _ in range(12):
                     if self._flow_straight_fatal(cur):
                         break
-                    res=_adv(cur,cur.direction,growth=1,pending=pending)
-                    if res is None:
+                    r=self._flow_dr_step(cur,pending)      # v18.2 (1e)
+                    if r is None:
                         break
-                    body,pending,ate=res
-                    cur=replace(cur,snake=body,food=cur.food-{body[0]} if ate else cur.food)
+                    cur,pending=r
                     walked+=1
                 lt=self._flow_frozen_turn(cur,st) if not t.pending else None
                 if lt is not None and fix:
@@ -1499,6 +2256,9 @@ class Controller:
                     if h is None or h<need:
                         self.flow_frozen_early_skips=getattr(self,'flow_frozen_early_skips',0)+1
                         lt=None
+                if lt is not None and self._flow_fz_blocked(now):
+                    self.flow_frozen_one_key=getattr(self,'flow_frozen_one_key',0)+1
+                    lt=None
                 if lt is not None:
                     why='Display frozen · fatal cell ahead: turn at the last free cell'
                     self.flow_frozen_escapes=getattr(self,'flow_frozen_escapes',0)+1
@@ -1507,12 +2267,36 @@ class Controller:
                         self.state=cur
                     if fix:
                         self._flow_escape_hold(now)
+                    self._flow_fz_mark(now)
                     return self._issue(Plan(lt,(cur.neighbor(cur.snake[0],lt),),why),why,False)
         if dec.stop:
             return Decision(None,'Display frozen · '+dec.reason,False)
         if self.FLOW_FROZEN_ESCAPE_ONLY_V18B and dec.plan is not None and dec.plan.direction is not None:
             # v18.1 (timing.md section 9/11 #5): of 47 live keys sent during a freeze only 10 landed clean; the
             # escape keys above go out, a planned turn waits for the next real frame
+            sc=getattr(self,'_flow_send_cell',None)
+            unchained=sc is not None and not (dec.reason or '').startswith('Chained') and not self._flow_fz_blocked(now)
+            wall_t=self.FLOW_FROZEN_WALL_TURN_V18C and unchained and sc==self._flow_wall_cell(st)
+            pocket_t=(not wall_t and self.FLOW_FROZEN_POCKET_V18D and unchained
+                      and self._flow_pocket_timed(st,sc,dec.plan.direction))
+            if wall_t or pocket_t:
+                # v18.2 (1c): the planned turn is timed for the cell before the fatal straight cell: it is the escape
+                # v18.3 (C3): or going straight past its turn cell loses the tail / meets a fatal cell within 3 cells
+                if pocket_t:
+                    self.flow_frozen_pocket_turns=getattr(self,'flow_frozen_pocket_turns',0)+1
+                    self._flow_fz_mark(now)
+                    if fix:
+                        self._flow_escape_hold(now)
+                    self._flow_fz_held=None
+                    return replace(dec,reason='Display frozen · pocket-timed turn: '+dec.reason)
+                self.flow_frozen_wall_turns=getattr(self,'flow_frozen_wall_turns',0)+1
+                self._flow_fz_mark(now)
+                if fix:
+                    self._flow_escape_hold(now)
+                self._flow_fz_held=None
+                return replace(dec,reason='Display frozen · wall-timed turn: '+dec.reason)
+            if sc is not None:
+                self._flow_fz_held=(dec.plan.direction,sc)      # v18.2 (1b): the escape at that cell takes it
             self.flow_frozen_keys_held=getattr(self,'flow_frozen_keys_held',0)+1
             return Decision(None,'Display frozen · no key (escape keys only): '+dec.reason,False)
         return replace(dec,reason='Display frozen · '+dec.reason)
@@ -1525,12 +2309,31 @@ class Controller:
         as landed at its planned cell."""
         last=getattr(self,'_flow_last_good',None)
         reason=(getattr(observation,'reason','') or '')
-        if last is None or not reason.startswith(self.FLOW_BLIND_REASONS):
+        head_loss=bool(self.FLOW_BLIND_HEAD_V18D and reason.startswith(('missing_head','ambiguous_head')))
+        if last is None or not (reason.startswith(self.FLOW_BLIND_REASONS) or head_loss):
             return None
         st,seen=last
         t=self.timing
-        if now-seen>self.FLOW_BLIND_MAX_S or not getattr(t,'phase_known',False) or t.frozen(now):
+        if head_loss:
+            # v18.3 (C6c): only a snake seen moving just before the loss (the dead red snake stands still first)
+            T=max(t.tick_ms or 0.0,150.0)/1000.0
+            lc=self.last_change
+            if lc is None or seen-lc>self.STILL_HEAD_TICKS*T or not getattr(self,'_flow_seen_move',False):
+                return None
+        if now-seen>self.FLOW_BLIND_MAX_S or t.frozen(now):
             return None
+        if not getattr(t,'phase_known',False):
+            # v18.3 (C6b): a provisional phase from the last recognised frame (the loss came right after a freeze or a
+            # re-anchor); the first recognised frame after the loss re-anchors it without a tick sample
+            a0=self._flow_provisional_arrival(seen) if self.FLOW_BLIND_PHASE_V18D else None
+            if a0 is None:
+                return None
+            t._arrival=a0
+            t._arrival_parts=None
+            self._flow_prov_a0=a0
+            self.flow_blind_provisional=getattr(self,'flow_blind_provisional',0)+1
+        if head_loss:
+            self.flow_blind_head=getattr(self,'flow_blind_head',0)+1
         if self._flow_level_over(now,early_s=1.0):
             # v13: the board is lost near the end of a level (the level change clears it): send nothing
             self.state=last[0]
@@ -1546,10 +2349,71 @@ class Controller:
                 st=self._flow_conservative(st0,st)
         self.state=st
         self.flow_blind_frames=getattr(self,'flow_blind_frames',0)+1
-        dec=self._flow_v2_decide(st,now,False,blind=True)
+        self._flow_blind_now=True
+        try:
+            dec=self._flow_v2_decide(st,now,False,blind=True)
+        finally:
+            self._flow_blind_now=False
         if dec.stop:
             return Decision(None,'Blind · '+dec.reason,False)
         return replace(dec,reason='Blind · '+dec.reason)
+
+    def _flow_body_rebuild(self,state,now):
+        """v18.3 (C6a): ``state`` with the body rebuilt from the last complete body when the tracked one is short
+        (the rest of the rings read as obstacles); else ``state``. Keeps the memory of the last complete body."""
+        snake=tuple(state.snake or ())
+        n=len(snake)
+        if n<2:
+            return state
+        lv=self._flow_level()
+        est=getattr(self,'_flow_len_est',None)
+        mem=getattr(self,'_flow_body_mem',None)
+        out=state
+        if (mem is not None and now-mem[1]<=self.BODY_MEM_S and mem[2]==lv and est is not None and est-n>=2
+                and len(mem[0])>n+1 and now-getattr(self,'_flow_len_scissors_t',-1e9)>=2.0
+                and 'shrink' not in (getattr(self,'_flow_len_picked',()) or ())):
+            body=mem[0]
+            cur=set(snake)
+            tail=snake[-1]
+            def adj(a,b):
+                return abs(a[0]-b[0])+abs(a[1]-b[1])==1
+            if tail in body:
+                j=body.index(tail)+1
+            else:
+                js=[i for i,c in enumerate(body) if c not in cur and adj(c,tail)]
+                j=min(js) if js else None
+            if j is not None:
+                obs=frozenset(state.obstacles)
+                cap=max(est,len(body))
+                added=[];last=tail
+                for c in body[j:]:
+                    if n+len(added)>=cap or c in cur or c not in obs or not adj(c,last):
+                        break
+                    added.append(c);last=c
+                if len(added)>=2:
+                    out=replace(state,snake=snake+tuple(added),obstacles=obs-frozenset(added))
+                    self.flow_body_rebuilds=getattr(self,'flow_body_rebuilds',0)+1
+                    self.flow_body_rebuilt_cells=getattr(self,'flow_body_rebuilt_cells',0)+len(added)
+        if est is None or len(out.snake)>=est-2:      # (the estimate runs a meal or two ahead of the drawn body)
+            self._flow_body_mem=(tuple(out.snake),now,lv)
+        return out
+
+    def _flow_provisional_arrival(self,seen):
+        """v18.3 (C6b): the snapshot arrival of the last recognised frame's head cell from its drawn progress (the
+        FlowTiming.observe formula), or None; not while the game is stalled."""
+        t=self.timing
+        if t is None or getattr(t,'stall_active',False):
+            return None
+        lp=getattr(self,'_flow_last_pg',None)
+        if lp is None or abs(lp[1]-seen)>1e-6:
+            return None
+        from .flow_timing import GLIDE_STRAIGHT
+        T=(t.tick_ms or 190.0)/1000.0
+        pg=lp[0]
+        if pg is not None and -0.55<=pg<=0.55:
+            return seen-((pg+0.5)+GLIDE_STRAIGHT)*T
+        fm=(getattr(t,'frame_ms',None) or 60.0)/1000.0
+        return seen-0.5*fm-GLIDE_STRAIGHT*T
 
     # v6: blind plans keep every cell of the last seen body occupied (a meal during the gap grows the snake,
     # so the tail cells the forecast drops may still be body).
@@ -1675,9 +2539,32 @@ class Controller:
     # level 1 (its clock is reliable); blind keys from 1 s before the estimated end of any level.
     FLOW_LEVEL_END_GUARD=True
     LEVEL_END_HOLD_S=3.5
+    # v19.2: see _process_observation
+    # v19.2: see _flow_simple_decide_v19. OFF: it reuses the wall aim, which is a SHORTER lead (a wall turn relies on
+    # the server's grace hold), so it sent these keys later, not earlier: sim seeds 104/105/111 died with it on
+    # (4 deaths in 18 seeds against 1), all three completed with it off. An early aim needs its own lead target.
+    V192_LATE_FATAL_AIM=False
+    LATE_FATAL_AIM_V196=True        # v19.6: the late-fatal turn's own earlier lead (see _flow_simple_decide_v19)
+    V192_FREEZE_HOLD=True
+    V192_FREEZE_LOSS_S=1.5
+    V192_FREEZE_HOLD_S=0.8
     # v13: no key once the drawn snake has not moved for more than 2 ticks (dead, or the board is going away).
     # Live v12 085815: two arrow keys went out 0.7-0.9 s after the death, before the board was relocated.
     FLOW_STILL_HEAD=True
+    FLOW_STILL_PENDING_V18I=True    # v18.7: a stalled key in flight that turns free here is waited for (see below)
+    STILL_PENDING_MAX_S=1.0
+
+    def _flow_still_pending(self,state,now):
+        """v18.7 (run1.md section 3): the head has not moved since last_change, the key in flight was sent before it
+        stopped (by at most the key latency), at most STILL_PENDING_MAX_S ago, and it turns into a free cell here:
+        the server is holding (a stall); the key is not lost and no other key should go."""
+        t=self.timing
+        if not self.FLOW_STILL_PENDING_V18I or t is None or not t.pending or self.last_change is None:
+            return False
+        pts=getattr(t,'_pending_time',None)
+        return (pts is not None and pts<=self.last_change+max(0.0,(t.latency_ms or 0.0)/1000.0)
+                and now-self.last_change<=self.STILL_PENDING_MAX_S
+                and self._flow_free_turn(state,t.pending_direction))
     STILL_HEAD_TICKS=2.0        # the next level's board appears ~3 s after the end
 
     LEVEL_START_LEN=3           # a round starts with a snake this short: the bot was there from the start
@@ -1748,6 +2635,11 @@ class Controller:
     # the fatal key had 142.6 ms of slack on paper and about -18 ms in truth.
     FLOW_TIMING_SUSPECT=True
     SUSPECT_FRAC=0.15
+    # v18.7 (run1.md section 3): a tick or period jump within SPEED_SUSPECT_S of a lightning pickup / expiry is the
+    # boost itself (FlowTiming.speed_event_t; with BOOST_END_NOMINAL_V18I the tick is the level's server tick at once),
+    # not suspect timing: it held the direct turn of the 143.5 s death and sent the route into the corner pocket
+    FLOW_BOOST_SUSPECT_V18I=True
+    SPEED_SUSPECT_S=1.5
     SUSPECT_NO_HOLD=False
 
     def _flow_tick_note(self,now):
@@ -1785,6 +2677,11 @@ class Controller:
         per=sum(pl)/len(pl) if len(pl)>=6 else None     # the mean of 6 cell periods (frames quantise each one)
         if not why and per and 0.05<per<0.5 and abs(per*1000.0-tick)>self.SUSPECT_FRAC*per*1000.0:
             why='period'
+        sev=getattr(t,'speed_event_t',None)
+        if (why in ('tick','period') and self.FLOW_BOOST_SUSPECT_V18I and sev is not None
+                and 0.0<=now-sev<=self.SPEED_SUSPECT_S):
+            self.flow_suspect_boost_skips=getattr(self,'flow_suspect_boost_skips',0)+1
+            why=''
         if why:
             self.flow_timing_suspect=getattr(self,'flow_timing_suspect',0)+1
             self.flow_suspect_why=why
@@ -1859,13 +2756,2016 @@ class Controller:
         t.clear_pending()
         t._planned=t._planned_k=None
         t._arrival=a0+k*T          # the visible head is now the turn cell
-        cur=replace(cur,direction=d)
+        if self.FLOW_LANDED_HEADING_V18D:
+            # v18.3: the forecast takes the heading from neck -> head unless turn_seen: without it the assumed landing
+            # was forecast straight on along the OLD heading (sim freeze rounds: "Straight" into the wall)
+            cur=replace(cur,direction=d,turn_seen=True)
+        else:
+            cur=replace(cur,direction=d)
         self._flow_last_good=(cur,now)
         self.flow_blind_assumed=getattr(self,'flow_blind_assumed',0)+1
         return cur
 
+    # ------------------------------------------------------------------ v19: the simple planner
+    # Snake v19: one planner (flow_simple.plan) decides every move: powerups, then the
+    # food, by the shortest time-aware route; tie-breaks spaced turns > fewer turns > no food before a powerup; tail
+    # safety is the only reason to deviate. The controller keeps perception, the item tracker, the timing layer
+    # (tick phase, per-level centre aim) and the recorder; it bypasses every older strategy layer (combo / x50 /
+    # triple banking, meal timing and guard, SHORT_* routes, corner anchors, pocket holds, lightning margins,
+    # waiting and circling, chained keys, fatal re-sends and hold escapes). One key in flight at a time; after each
+    # turn the planned cell is kept as a commitment only until the body geometry confirms (or contradicts) it.
+    FLOW_SIMPLE_V19=True
+    V19_COMMIT_S=1.0                # a commitment older than this is dropped (the geometry decides)
+    V19_COMMIT_WAIT=False           # off: holding the next turn until the body shows the last one sent it late (sim)
+    V19_SOLID_S=0.35                # an obstacle sprite on a cell the body left less than this ago is a tail ghost (sim: 0.3 s)
+    # Turn pairs. When the route's first
+    # turn (K1) is followed by a turn on the very next cell, the second key (K2) is tapped PAIR_CHAIN_MIN_S after K1
+    # while K1 is still in flight, as a chained key (flow_timing chain_sent: graded at its own cell once K1 lands). The
+    # game client holds it until the server confirms K1 and sends it at once, so the server applies it on the next tick
+    # (v18 live: 1048 of 1054 chained pairs turned on consecutive cells). v19 sent the next key only after K1 showed on
+    # screen (median 186 ms after K1), a tick too late for a consecutive cell at most ticks. K2 is not tapped later
+    # than PAIR_CHAIN_MAX_T ticks after K1 (it could miss the tick after K1's); then the pair is dropped and the
+    # planner re-plans after the acknowledgement (no pair from that state). No chain on blind or frozen frames.
+    PAIR_CHAIN_TP=True
+    PAIR_CHAIN_MIN_S=0.05           # K1's least hold (flow_timing.CHAIN_MIN_GAP_S): the game polls isDown per frame
+    PAIR_CHAIN_MAX_T=0.9
+
+    # v19.7 N1:
+    # a probe replan with no plan and no stop (the level-start hold, the post-freeze catch-up hold, "Straight", "Turn
+    # timed") is a healthy board, not a failed adoption: the runtime keeps valid_frames, so the first frame whose
+    # decision is a key adopts the probe and sends it on that frame. Before, valid_frames went back to 0 on every such
+    # replan and the next frame (the first with a plan) only counted to 1: 15 of 15 level-start turns were decided and
+    # never sent (live 192147, 192713, 134551). A maze probe (kind 'maze') keeps the old rule.
+    FLOW_ADOPT_V197=True
+
+    # v19.7 N2 FOOD_TAIL_HOLD_V197: the food on the cell beside the tail
+    # is read as one more body ring (the drawn tail) for 0.1-0.25 s, about once a minute (192147: 8 episodes, 4 with
+    # the target dropped: "no target: follow the tail", and the timed turn lost; at 314.28 the food came back with the
+    # head one cell from the turn and the late 'u' was fatal). A food of the last frame that is now the drawn tail,
+    # on a cell the snake did not occupy on that frame (so the head never ate it), stays food for up to
+    # V197_FOOD_TAIL_S, and that tail cell is dropped from the body (the length estimate, the walk and the planner
+    # see the true snake). While held, a drawn body still one ring longer than the true one with its tail beside the
+    # food is cut the same way (192147 at 314.249: the misread chain moved on with the snake, tail (10,2)), and the held
+    # food cell is not an obstacle (the fading ring sprite read as one at 314.249).
+    FOOD_TAIL_HOLD_V197=True
+    V197_FOOD_TAIL_S=0.3
+
+    def _v197_food_tail(self,state,now):
+        prev=getattr(self,'_v197_ft_prev',None)
+        held=getattr(self,'_v197_ft_held',None)      # (food cell, since, the true length then)
+        snake=tuple(tuple(c) for c in (state.snake or ()))
+        food=frozenset(tuple(c) for c in (state.food or ()))
+        out=state
+
+        def adj(a,b):
+            return abs(a[0]-b[0])+abs(a[1]-b[1])==1
+        if held is not None:
+            c,t0,n0=held
+            if (now-t0>self.V197_FOOD_TAIL_S or c in food or not snake or snake[0]==c or c in snake[:-1]
+                    or len(snake)<3):
+                held=None                   # the food is drawn again, eaten, or the hold ran out
+            else:
+                sn=snake
+                if snake[-1]==c or (len(snake)==n0+1 and adj(snake[-1],c)):
+                    sn=snake[:-1]           # the ring on the food (or the ring the misread chain still carries)
+                out=replace(state,snake=sn,food=food|{c},obstacles=frozenset(state.obstacles)-{c})
+                self.flow_v197_food_tail=getattr(self,'flow_v197_food_tail',0)+1
+        if held is None and prev is not None and len(snake)>=4 and now-prev[2]<=self.V197_FOOD_TAIL_S:
+            pfood,pbody,_=prev
+            tail=snake[-1]
+            if (tail in pfood and tail not in food and tail not in pbody and tail not in snake[:-1]
+                    and snake[0]!=tail and adj(tail,snake[-2])):
+                held=(tail,now,len(snake)-1)
+                out=replace(state,snake=snake[:-1],food=food|{tail},obstacles=frozenset(state.obstacles)-{tail})
+                self.flow_v197_food_tail=getattr(self,'flow_v197_food_tail',0)+1
+                self.flow_v197_food_tail_eps=getattr(self,'flow_v197_food_tail_eps',0)+1
+        self._v197_ft_held=held
+        self._v197_ft_prev=(frozenset(tuple(c) for c in out.food),frozenset(tuple(c) for c in out.snake),now)
+        return out
+
+    # v19.7 N3 LATE_FATAL_GUARD_V197 (v195-live2 report; deaths 192147 at 314.29 and 172405): a late-fatal turn (its
+    # landing one cell late is fatal) whose lead is already shorter than its late-fatal target by more than a frame
+    # is not sent: the route is planned again without this late turn (its first cell blocked, so no plan lands the
+    # late copy: straight on to the late-landing cell and the fatal turn there), and when that plan goes straight on
+    # here (no key now), or turns the other way here with both its late and early landings free (that key goes out
+    # now instead), and reaches its first pickup at most V197_GUARD_EXTRA moves later than the turn's route, it is
+    # taken. Otherwise the key goes out as before.
+    LATE_FATAL_GUARD_V197=True
+    V197_GUARD_EXTRA=10
+
+    def _v197_late_guard(self,p,fb,fhd,fgap,nxt,walk_board,grow,aim_wall,w,hgt,base_obs,foods,its,level,pgrow,wrap,tick,life,
+                         soft,clk,skip,surv,changed):
+        from . import flow_simple as fs
+        t=self.timing
+        x=getattr(t,'last_lead_ms',None)
+        if x is None or not hasattr(t,'lead_target_ms'):
+            return None
+        target=t.lead_target_ms(aim_wall,False,True)
+        dt=t.frame_ms
+        if x>=target-dt:
+            return None
+        if not p.path:
+            return None
+        tc=tuple(p.path[0])         # the turn's first cell: blocked, the replan cannot take this turn here
+        self.flow_v197_guard_checks=getattr(self,'flow_v197_guard_checks',0)+1
+
+        def cost(q):
+            if q.targets and q.path:
+                try:
+                    return q.path.index(tuple(q.targets[0]))+1
+                except ValueError:
+                    return len(q.path)
+            return None
+        c0=cost(p)
+        p2=fs.plan(w,hgt,fb,fhd,gap=fgap,obstacles=frozenset(base_obs)|{tc},food=[c for c in foods if c!=tc],
+                   items={c:k for c,k in its.items() if c!=tc},level=level,grow=pgrow,wrap=wrap,tick_s=tick,
+                   life={c:v for c,v in life.items() if v is not None},soft_walls=soft,clock_left=clk,skip_kinds=skip,
+                   survive=surv)
+        c2=cost(p2)
+        self.flow_v197_guard_last=(c0,c2,p2.direction,p2.mode,p2.safe,p2.reason)
+        ok=(p2.direction is not None and p2.direction!=p.direction and p2.safe and p2.mode=='route'
+            and c2 is not None and (c0 is None or c2<=c0+self.V197_GUARD_EXTRA))
+        if ok and p2.direction!=fhd:
+            # the other turn at the same cell: its key goes out now with the same short lead, so it is taken only when
+            # its landing one cell late and one cell early are both free
+            free=fs._free_step(fb,grow)
+            d2=p2.direction
+            lc2=walk_board.step(nxt,d2) if nxt is not None else None
+            ok=lc2 is not None and free.get(lc2,0)<=2
+            if ok and len(fb)>1:
+                ec=walk_board.step(fb[1],d2)
+                ok=ec is not None and not (ec in set(fb[2:]) and ec!=fb[-1])
+                if ok:
+                    ec2=walk_board.step(ec,d2)
+                    ok=ec2 is not None and free.get(ec2,0)<=1
+        if not ok:
+            self.flow_v197_guard_sent=getattr(self,'flow_v197_guard_sent',0)+1
+            return None
+        extra=c2-(c0 if c0 is not None else c2)
+        if p2.direction!=fhd:
+            self.flow_v197_guard_swaps=getattr(self,'flow_v197_guard_swaps',0)+1
+            p2.reason=(f'Late-fatal guard (v19.7): lead {x:.0f} ms < {target:.0f} ms; {p2.direction} instead of '
+                       f'{p.direction} (+{extra} moves) · '+p2.reason)
+            return p2
+        self.flow_v197_guard_holds=getattr(self,'flow_v197_guard_holds',0)+1
+        return Decision(None,f'Late-fatal guard (v19.7): lead {x:.0f} ms < {target:.0f} ms; no turn into {tc}, straight on'
+                             f' (+{extra} moves) · '+p2.reason,changed)
+
+    # v19.8 HELMET_WRAP_LATE_V198: the decision plans
+    # without the helmet's wrap, so a turn at the board edge has no straight cell and counts as a wall turn: the short
+    # wall lead (the server holds a late key at a wall) and no late-landing check. With the helmet on there is no hold:
+    # a late key wraps the head to the far edge and turns there (070804: 'l' for (8, 0) landed at (8, 13) into the bar
+    # (7, 13); 064555: 'd' for (0, 5) at (20, 5) into the bar (20, 6); 034139: the helmet taken ON the turn cell (4, 13),
+    # 'r' landed at (4, 0) into the body). While the helmet may be on (soft walls, or a shield eaten by the time the key
+    # acts), the late landing is stepped through the wrap; when it is fatal the turn is late-fatal: the late-fatal lead
+    # (not the wall lead) and the N3 guard, whose other-turn check also steps through the wrap.
+    HELMET_WRAP_LATE_V198=True
+
+    @staticmethod
+    def _v198_helmet(soft,edible,left):
+        """The helmet may be on when the key acts: soft walls, or a shield eaten on the walk to the turn cell."""
+        return bool(soft) or any(k=='shield' and c not in left for c,k in (edible or {}).items())
+
+    @staticmethod
+    def _v198_wrap_late(fb,fhd,d,w,hgt,blocked,grow):
+        """(late landing fatal, the wrapped straight cell or None when it is fatal itself, the wrap board) of the turn
+        ``d`` at ``fb[0]`` whose straight cell is off the board: the late key acts one cell on, through the wrap."""
+        from . import flow_simple as fs
+        wb=fs.Board(w,hgt,blocked,True)
+        nw=wb.step(fb[0],fhd)
+        free=fs._free_step(fb,grow)
+        if nw is None or free.get(nw,0)>1:
+            return True,None,wb                     # straight on through the wrap is fatal itself: no late landing lives
+        lc=wb.step(nw,d)
+        return (lc is None or free.get(lc,0)>2),nw,wb
+
+    def _tp_note_pair(self,p,fb,kd,w,hgt,wrap,now):
+        """At K1's send: the plan's next turn is on the next cell (a turn pair): remember it for the chained K2."""
+        self._tp_pair=None
+        if not self.PAIR_CHAIN_TP or len(p.path)<2:
+            return
+        d2=self._v19_dir(tuple(p.path[0]),tuple(p.path[1]),w,hgt,wrap)
+        from .flow_simple import OPP
+        if d2 is None or d2==kd or d2==OPP[kd]:
+            return
+        self._tp_pair=dict(d1=kd,c1=tuple(fb[0]),d2=d2,c2=tuple(p.path[0]),nxt=tuple(p.path[1]),t=now,why=p.reason)
+        self.flow_tp_pairs=getattr(self,'flow_tp_pairs',0)+1
+
+    def _tp_chain(self,state,now,changed,blind):
+        """K1 of a turn pair is in flight: tap K2 now (chained), wait for K1's hold, or drop the pair (None)."""
+        pr=getattr(self,'_tp_pair',None)
+        if pr is None:
+            return None
+        t=self.timing
+        D1,D2=self._CORE_DIR[pr['d1']],self._CORE_DIR[pr['d2']]
+        ts=getattr(t,'_pending_time',None)
+        promoted=bool(getattr(t,'pending_promoted',None) and t.pending_promoted())
+        if (t.pending_direction is not D1 or ts is None or ts<pr['t']-1e-6 or getattr(t,'_chain',None) is not None
+                or promoted):
+            self._tp_pair=None              # not our K1 in flight (re-sent, replaced, landed, or already chained)
+            return None
+        if blind or getattr(state,'display_frozen',False):
+            self._tp_pair=None
+            self.flow_tp_dropped=getattr(self,'flow_tp_dropped',0)+1
+            return None
+        el=now-ts
+        if el<self.PAIR_CHAIN_MIN_S:
+            return Decision(None,f'Turn pair: the chained key for {pr["c2"]} waits for the first key\'s hold',changed)
+        T=(t.tick_ms or 190.0)/1000.0
+        obs=set(tuple(c) for c in state.obstacles)
+        if el>max(self.PAIR_CHAIN_MIN_S+0.03,self.PAIR_CHAIN_MAX_T*T) or pr['c2'] in obs or pr['nxt'] in obs:
+            self._tp_pair=None              # too late for the tick after K1's (or the pair's cells changed): re-plan
+            self.flow_tp_late=getattr(self,'flow_tp_late',0)+1
+            return None
+        self._tp_pair=None
+        if self.PAIR_CONFIRM_V198:
+            self._v198_pair=dict(c1=pr['c1'],d1=pr['d1'],c2=pr['c2'],d2=pr['d2'],nxt=pr['nxt'],t=now,
+                                 lim=max(self.V198_PAIR_WAIT_S,self.V198_PAIR_WAIT_T*T))
+        if self.PAIR_RESEND_V199:
+            self._v199_pair=dict(c1=pr['c1'],d1=pr['d1'],c2=pr['c2'],d2=pr['d2'],nxt=pr['nxt'],t=now)
+        self._flow_chain=(D2,pr['c2'])     # command_sent -> timing.chain_sent(planned=c2)
+        self._v19_key=(pr['d2'],pr['c2'])
+        self.flow_tp_chains=getattr(self,'flow_tp_chains',0)+1
+        why=f'Chained turn (turn pair) at {pr["c2"]} · '+pr['why']
+        # retry: the dispatcher sends a key equal to the drawn heading (an S pair's K2 is the old heading)
+        return self._issue(Plan(D2,(pr['nxt'],),why),why,changed,retry=True)
+
+    # v19.8 PAIR_CONFIRM_V198: K1 'u' for (14, 6) and the chained
+    # K2 'l' for (14, 5) were in flight when a misread frame drew the head at (15, 6) heading up: the timing graded K1
+    # early, K2 resolved, and the next frame's route key 'u' (379.124) went out behind K2; it turned at (13, 5) into the
+    # bar (13, 4). After a chained pair no new key is sent until the drawn body shows both turns (nxt, c2, c1 in a
+    # row), or shows the pair broken (a turn cell passed without its turn), or V198_PAIR_WAIT_S / _T ticks passed.
+    PAIR_CONFIRM_V198=True
+    V198_PAIR_WAIT_S=0.6
+    V198_PAIR_WAIT_T=4.0
+    PAIR_SHIFT_V199=True        # v19.9: a K1 turn drawn at another cell than c1 ends the pair wait (_v198_pair_wait)
+
+    def _v198_pair_wait(self,body,now):
+        """True while a chained turn pair is not yet confirmed by the drawn body (see PAIR_CONFIRM_V198)."""
+        pr=getattr(self,'_v198_pair',None)
+        if pr is None:
+            return False
+        c1,c2,nx=pr['c1'],pr['c2'],pr['nxt']
+        done=now-pr['t']>pr['lim']
+        if not done:
+            for i in range(len(body)-2):
+                if body[i]==nx and body[i+1]==c2 and body[i+2]==c1:
+                    done=True                           # both turns show
+                    break
+        if not done and c1 in body[1:] and body[body.index(c1)-1]!=c2:
+            done=True                                   # K1 did not turn at c1 (late, early or lost): re-plan
+        if not done and c2 in body[1:] and body[body.index(c2)-1]!=nx:
+            done=True                                   # K2 did not turn at c2
+        if not done and self.PAIR_SHIFT_V199 and c1 not in body:
+            # v19.9 (sim seed 190 L4): K1 landed a cell late or early, so c1 is never drawn and the checks above
+            # never fire; the gate held every key for V198_PAIR_WAIT_S while the head ran into its own body. A d1
+            # turn drawn at another cell is K1: the pair is broken, re-plan now.
+            for j in range(min(4,len(body)-2)):
+                k=body[j+1]
+                if (self._v19_dir(k,body[j],99,99,False)==pr.get('d1')
+                        and self._v19_dir(body[j+2],k,99,99,False)!=pr.get('d1')
+                        and abs(k[0]-c1[0])+abs(k[1]-c1[1])<=1):
+                    done=True
+                    self.flow_v199_pair_shift=getattr(self,'flow_v199_pair_shift',0)+1
+                    break
+        if done:
+            self._v198_pair=None
+            return False
+        self.flow_v198_pair_waits=getattr(self,'flow_v198_pair_waits',0)+1
+        return True
+
+    def _v19_reset(self):
+        self._v198_pair=None
+        self._v19_key=None              # (dir 'u'.., planned cell) of the key in flight
+        self._v19_commit=None           # (dir, cell, t): acknowledged turn not yet confirmed by the body
+        self._v19_cache=None
+
+    @staticmethod
+    def _v19_dir(a,b,w,h,wrap):
+        dx,dy=b[0]-a[0],b[1]-a[1]
+        if wrap:
+            if abs(dx)>1:
+                dx=-1 if dx>0 else 1
+            if abs(dy)>1:
+                dy=-1 if dy>0 else 1
+        return {(0,-1):'u',(1,0):'r',(0,1):'d',(-1,0):'l'}.get((dx,dy))
+
+    @staticmethod
+    def _v19_ahead(head,d,cell,n,w,h,wrap):
+        """``cell`` is 1..n steps from ``head`` along ``d``."""
+        from .flow_simple import DIRS
+        x,y=head;dx,dy=DIRS[d]
+        for _ in range(max(0,n)):
+            x,y=x+dx,y+dy
+            if wrap:
+                x,y=x%w,y%h
+            if (x,y)==cell:
+                return True
+        return False
+
+    def _flow_simple_frozen(self,state,now):
+        """v19: a display freeze. The decision is made from the last real state (the timing counts the cells since
+        its arrival); only a turn whose straight cell is fatal goes out (_flow_simple_decide with blind=True)."""
+        last=getattr(self,'_flow_last_good',None)
+        t=self.timing
+        if not getattr(self,'_flow_seen_move',False) or len(state.snake)<=1:
+            return None
+        fs=getattr(state,'frozen_s',0.0) or 0.0
+        v193=self.FREEZE_NO_DEADRECKON_V193
+        if (last is None or fs>self.FROZEN_SURVIVE_S or (not v193 and not getattr(t,'phase_known',False))
+                or t.frozen(now) or now-last[1]>self.FROZEN_SURVIVE_S+0.3):
+            return None
+        if v193 and self.FREEZE_ESCAPE_V195:
+            return self._v195_frozen(now)       # v19.5: the run-on head; one escape before a fatal cell only
+        if t.pending:
+            return Decision(None,'Display frozen · waiting for the key in flight',False)
+        if v193:
+            return self._v193_frozen(now)
+        self.state=last[0]
+        dec=self._flow_v2_decide(last[0],now,False,blind=True)
+        return replace(dec,reason='Display frozen · '+(dec.reason or ''),stop=False)
+
+    # v19.3: in most
+    # display freezes the game itself pauses and resumes where it stopped (180 of 348 v19.1 freezes of 0.3 s or more
+    # moved at most 1 cell where 3-6 were due), so a key timed from the dead-reckoned head lands early (225441: the
+    # 'l' at the virtual (20,13) landed 2 cells early). While the display is frozen no key goes out from a
+    # dead-reckoned position. The one exception: the cell straight ahead of the last REAL head is fatal; the server
+    # holds the snake there until a key arrives (v183-live/walls.md), so an escape planned from that real head (no
+    # cells ahead) lands on that cell whether the game paused or ran on. The first moving frame re-syncs (the tracker
+    # reads the real body; FLOW_JUMP_V18A drops the old phase) and plans again. A board loss with no real frame since
+    # the freeze is not dead-reckoned either (_flow_blind is skipped; V192_FREEZE_HOLD holds it).
+    FREEZE_NO_DEADRECKON_V193=True
+
+    def _v193_frozen(self,now):
+        real=getattr(self,'_v193_real',None) or getattr(self,'_flow_last_good',None)
+        st=real[0]
+        self.state=st
+        self._v193_h0=True
+        try:
+            dec=self._flow_v2_decide(st,now,False,blind=True)
+        finally:
+            self._v193_h0=False
+        sent=dec.plan is not None and dec.plan.direction is not None and not dec.stop
+        if sent:
+            self.flow_v193_escapes=getattr(self,'flow_v193_escapes',0)+1
+        else:
+            self.flow_v193_frozen_holds=getattr(self,'flow_v193_frozen_holds',0)+1
+        return replace(dec,reason='Display frozen · '+(dec.reason or ''),stop=False)
+
+    def _v193_no_blind(self):
+        """v19.3: no real frame since the last display freeze (a board loss then must not dead-reckon)."""
+        if not self.FREEZE_NO_DEADRECKON_V193:
+            return False
+        fz=getattr(self,'_v192_fz_t',None)
+        real=getattr(self,'_v193_real',None)
+        return fz is not None and (real is None or real[1]<=fz)
+
+    # v19.4: the game does NOT pause in most display freezes. In 171 of
+    # 192 v19.1 freezes of 0.3 s or more the server ran on; on the resume the display fast-forwards the backlog
+    # (median 3.8 ticks behind at the first moving frame, 2.8 at +0.1 s, 1.2 at +0.2 s, back to steady by +0.3 s; moves
+    # 1-3 after the resume come 0.2-0.4 ticks apart). Keys decided on those frames were timed from a head 1-3 cells
+    # behind the server's, with a phase anchored on catch-up arrivals: 11 of the 13 v19.1 class B deaths. For the
+    # settle (from the first moving frame to the first steady move, at most V194_SETTLE_MAX_S):
+    # - every catch-up move voids the tick anchor (the timing re-anchors on the first steady move only);
+    # - the reach of a key sent now is the steady horizon plus the backlog (ticks due since the frozen cell's arrival,
+    #   by the pre-freeze phase, minus the cells drawn since): the server may be anywhere up to there (the game ran on
+    #   in 171 of 192 freezes; a paused one has no backlog, so the escape below must be free where it lands early);
+    # - no route key; a fatal cell inside the reach is escaped at once (no wait, no post_at), with a turn that is
+    #   also free where it lands if the game paused instead (the steady horizon).
+    POSTFREEZE_RESYNC_V194=True
+    V194_MIN_FREEZE_S=0.1           # shorter episodes leave under a tick of backlog
+    POSTFREEZE_TICKREL_V196=True    # v19.6: the gate is V196_MIN_FREEZE_TICKS x the tick, still + frame gap (see _v194_begin)
+    V196_MIN_FREEZE_TICKS=0.75
+    V194_STEADY_FRAC=0.7            # a move this many ticks after the previous drawn move is on the server's grid
+    V194_SETTLE_MAX_S=0.5           # backlog p50 0.57 / p90 1.46 ticks at +0.3 s, steady (0.4 / 1.3) by +0.4 s
+    V194_MAX_REACH=6
+    V194_GLIDE=0.75                 # flow_timing.GLIDE_STRAIGHT
+    V194_CATCHUP_FRAC=0.6           # a move sooner than this after the previous one is the display fast-forwarding
+    # OFF: count the backlog only after the resume shows a run-on. It delayed the escape by 40-210 ms in 9 of the 11
+    # replayed class B windows (the snake is in the server's ~0.3 s hold by then); the game ran on in 89 % of freezes,
+    # and a paused game's early escape is still a free turn (_v194_escape_dir checks every cell it can land on)
+    V194_RANON_GATE=False
+
+    def _v194_begin(self,state,now):
+        """The first moving frame after a display freeze (before FLOW_JUMP_V18A drops the old phase)."""
+        fz=getattr(self,'_flow_fz_ep_s',0.0) or 0.0
+        t=self.timing
+        if t is None:
+            return
+        T=(t.tick_ms or 190.0)/1000.0
+        if self.POSTFREEZE_TICKREL_V196:
+            # v19.6: the still measured to this first moving frame (the
+            # last frozen frame's frozen_s plus the frame gap) against the tick in force (boosted while the lightning
+            # runs): a 0.097 s still at a 119 ms boosted tick left a backlog of a cell, under the flat 0.1 s gate
+            lf=getattr(self,'_v192_fz_t',None)
+            gap=min(0.1,max(0.0,now-lf)) if lf is not None else 0.0
+            if fz+gap<self.V196_MIN_FREEZE_TICKS*T:
+                return
+            if fz<self.V194_MIN_FREEZE_S:
+                self.flow_v196_short_settles=getattr(self,'flow_v196_short_settles',0)+1
+        elif fz<self.V194_MIN_FREEZE_S:
+            return
+        prev=getattr(self,'_v194',None)
+        if prev is not None and now-prev['t0']<=self.V194_SETTLE_MAX_S+fz+0.2:
+            # a freeze inside the settle: the backlog keeps its pre-freeze date
+            prev.update(t0=now,k=0,last=None,fz=prev['fz']+fz)
+            self.flow_v194_settles=getattr(self,'flow_v194_settles',0)+1
+            return
+        try:
+            a=t.phase_arrival() if hasattr(t,'phase_arrival') else getattr(t,'_arrival',None)
+        except Exception:
+            a=None
+        ls=getattr(t,'_last_state',None)
+        head=ls.snake[0] if ls is not None and ls.snake else None
+        self._v194={'t0':now,'a':a,'T':T,'head':head,'cells':0,'k':0,'last':None,'fz':fz,'ranon':False}
+        self.flow_v194_settles=getattr(self,'flow_v194_settles',0)+1
+
+    def _v194_after_observe(self,state,now):
+        """Count the drawn moves of the settle; void the anchor on catch-up moves, end on the first steady one."""
+        s=self._v194
+        t=self.timing
+        if now-s['t0']>self.V194_SETTLE_MAX_S:
+            self._v194=None
+            self.flow_v194_timeouts=getattr(self,'flow_v194_timeouts',0)+1
+            return
+        if not state.snake or s['head'] is None:
+            return
+        h0,h1=s['head'],state.snake[0]
+        if h1==h0:
+            return
+        c=abs(h1[0]-h0[0])+abs(h1[1]-h0[1])
+        if c>4:
+            c=1                                         # an edge wrap
+        s['cells']+=c
+        s['head']=h1
+        gap=now-s['last'] if s['last'] is not None else None
+        steady=s['k']>=1 and c==1 and gap is not None and gap>=self.V194_STEADY_FRAC*s['T']
+        if c>=2 or (s['k']>=1 and gap is not None and gap<self.V194_CATCHUP_FRAC*s['T']):
+            s['ranon']=True                             # a jump or a fast-forwarded move: the game ran on
+        s['k']+=1
+        s['last']=now
+        if steady:
+            self._v194=None                             # this move's arrival is the fresh anchor
+            self.flow_v194_steady=getattr(self,'flow_v194_steady',0)+1
+            return
+        t._arrival=t._prev_arrival=None                 # a catch-up arrival: no phase from it
+        t._arrival_parts=None
+        t._planned=t._planned_k=None
+        if hasattr(t,'_pf_raw'):
+            t._pf_raw=None
+
+    def _v194_backlog(self,now):
+        """Cells the server may be ahead of the drawn head (ran on through the freeze), >= 0."""
+        s=self._v194
+        if self.V194_RANON_GATE and not s.get('ranon'):
+            return 0            # no evidence yet that the game ran on (it may have paused: then there is no backlog)
+        T=s['T']
+        # snapshots due since the frozen cell's snapshot, less the glide (a drawn move shows ~0.75 T after its
+        # snapshot): 0 in steady play
+        due=(math.floor((now-s['a'])/T-self.V194_GLIDE) if s['a'] is not None
+             else int(round(s['fz']/T)))
+        return max(0,due-s['cells'])
+
+    def _v194_reach(self,now,h):
+        """The walk length for this frame inside the settle, or None outside it."""
+        s=getattr(self,'_v194',None)
+        if s is None:
+            return None
+        if now-s['t0']>self.V194_SETTLE_MAX_S:
+            self._v194=None
+            self.flow_v194_timeouts=getattr(self,'flow_v194_timeouts',0)+1
+            return None
+        return max(1,min(self.V194_MAX_REACH,max(h,1)+self._v194_backlog(now)))
+
+    def _v194_escape_dir(self,plan,d,board,body,grow,gd,hd0,gap,cm,edible,lo,hh):
+        """The escape turn planned at the last free cell (walk ``hh``) must also be free at the cells before it the
+        server may be on (walks lo..hh-1); else the other side when that one is; else the plan as it is."""
+        from . import flow_simple as fs
+
+        def free_all(dd):
+            for n in range(lo,hh+1):
+                w=self._v19_walk(board,body,grow,gd,hd0,gap,cm,n,edible)
+                if w is None:
+                    return False
+                b,hd,_g,gr,_f,_l=w
+                if dd in (hd,fs.OPP[hd]):
+                    return False
+                nb=board.step(b[0],dd)
+                if nb is None or fs._free_step(b,gr).get(nb,0)>1:
+                    return False
+            return True
+        if d is None or hh<=lo or free_all(d):
+            return plan
+        sides=[od for od in ('u','r','d','l') if od!=d and free_all(od)]     # (free_all refuses the heading/reverse)
+        if self.FREEZE_KEYS_V198 and len(sides)>1:
+            w=self._v19_walk(board,body,grow,gd,hd0,gap,cm,hh,edible)
+            if w is not None:       # v19.8 (c): the free side with the most room at the farthest reachable cell
+                sides.sort(key=lambda od:self._v198_side_room(board,w[0],w[3],od),reverse=True)
+        for od in sides:
+            self.flow_v194_side_swaps=getattr(self,'flow_v194_side_swaps',0)+1
+            return Plan(self._CORE_DIR[od],(),plan.reason+' (v19.4: the side free at every reachable cell)')
+        return plan
+
+    # v19.5: in 9 of the 11 v19.1 class B deaths left after v19.4
+    # the server head reached a wall, bar or body DURING the display freeze (the game ran on in 171 of 192 freezes) and
+    # its ~0.3 s grace hold ran out before the first moving frame; only a key sent during the freeze could save it. While
+    # the display is frozen the server head is dead-reckoned from the pre-freeze tick phase and anchor (FlowTiming's
+    # phase_arrival, which stays right through a run-on), the key in flight counted as landed at its planned cell and the
+    # lightning boost (and its revert) in the tick. ONLY when that head meets a fatal cell by the server's next move is
+    # ONE escape sent, posted so that it reaches the server V195_HOLD_AIM_S into the hold at that cell (post_at, as a
+    # timed wall turn). Its side must be free at every cell the server may then be on, from the first cell past the
+    # key in flight ("paused at the last real head") to the run-on cell; else the side free at the run-on cell (the
+    # planner's). Route turns stay forbidden while frozen (v19.3). After the resume the escape is the key in flight for
+    # v19.4's settle; no second escape until it shows, is acknowledged, or V195_GUARD_S has passed.
+    FREEZE_ESCAPE_V195=True
+    AFTER_DEATH_ESCAPE_V196=True    # v19.6: no in-freeze escape later than V196_HOLD_LEFT_S past its aim (see _v195_send)
+    V196_HOLD_LEFT_S=0.25           # 0.25 s past the aim (0.12 s into the hold): the key lands ~0.33 s into it, past the measured 0.21-0.27 s hold
+    V195_HOLD_AIM_S=0.12            # into the hold (0.21-0.27 s measured + the stop; judge.py models 0.3 s)
+    V195_MAX_REACH=10               # cells (a 0.75 s freeze at the boosted L5 tick + the key's lead)
+    V195_GUARD_S=0.5                # after the resume: v19.4's settle length
+
+    def _v195_episode(self,now):
+        """The freeze episode record (anchor, tick, boost, key in flight), created on its first frozen frame."""
+        ep=getattr(self,'_v195_ep',None)
+        if ep is not None and now-ep['last']<=0.5:
+            ep['last']=now
+            return ep
+        t=self.timing                       # (a stale record, no resume seen in between: a new episode)
+        try:
+            a=t.phase_arrival() if hasattr(t,'phase_arrival') else getattr(t,'_arrival',None)
+        except Exception:
+            a=None
+        T=(t.tick_ms or 190.0)/1000.0
+        rv=getattr(t,'_speed_revert',None)
+        Ts=None
+        if rv is not None:
+            from .flow_timing import LEVEL_NOMINAL_TICK_MS,BOOST_END_NOMINAL_V18I
+            nom=(LEVEL_NOMINAL_TICK_MS.get(int(t.level or 0))
+                 if BOOST_END_NOMINAL_V18I and getattr(t,'_level_seen',False) else None)
+            Ts=(nom/1000.0) if nom else T*rv[1]
+        inflight=None
+        if t.pending:
+            d=self._CORE_HD.get(t.pending_direction)
+            k=getattr(self,'_v19_key',None)
+            cell=k[1] if (k is not None and k[0]==d) else getattr(t,'_planned',None)
+            inflight=(d,tuple(cell),now) if (d is not None and cell is not None) else None
+        ep={'t0':now,'last':now,'a':a,'T':T,'rv':rv,'Ts':Ts,'inflight':inflight,'esc':None,'grid':None}
+        self._v195_ep=ep
+        self._v199_timed=None
+        self.flow_v195_episodes=getattr(self,'flow_v195_episodes',0)+1
+        return ep
+
+    def _v195_frozen(self,now):
+        t=self.timing
+        ep=self._v195_episode(now)
+        if ep['esc'] is not None:
+            return Decision(None,'Display frozen · in-freeze escape sent (v19.5); no second key',False)
+        if ep['a'] is None or (t.pending and ep['inflight'] is None):
+            if t.pending:
+                return Decision(None,'Display frozen · waiting for the key in flight',False)
+            return self._v193_frozen(now)               # no pre-freeze phase: v19.3 (the last real head only)
+        real=getattr(self,'_v193_real',None) or getattr(self,'_flow_last_good',None)
+        st=real[0]
+        self.state=st
+        self._v195_on=ep
+        try:
+            dec=self._flow_v2_decide(st,now,False,blind=True)
+        finally:
+            self._v195_on=None
+        return replace(dec,reason='Display frozen · '+(dec.reason or ''),stop=False)
+
+    def _v195_grid(self,ep):
+        """Server move times since the frozen cell's arrival (k = 0..V195_MAX_REACH+1), the boost revert included (the
+        tick in flight at the revert is still the fast one: SPEED_EXPIRY_V18C)."""
+        g=ep.get('grid')
+        if g is None:
+            x=ep['a'];g=[x];rv=ep['rv']
+            for _ in range(self.V195_MAX_REACH+1):
+                x+=ep['T'] if (rv is None or x<rv[0] or ep['Ts'] is None) else ep['Ts']
+                g.append(x)
+            ep['grid']=g
+        return g
+
+    def _v195_lead(self):
+        t=self.timing
+        try:
+            return t.lead_min_ms()/1000.0
+        except Exception:
+            return max(0.0,(t.latency_ms or 0.0)/1000.0)+0.015
+
+    def _v195_reach(self,now,ep):
+        """The walk length: one move past the moves the server has made when a key sent now arrives."""
+        g=self._v195_grid(ep)
+        lead=self._v195_lead()
+        n=sum(1 for x in g[1:] if x<=now+lead)
+        return max(1,min(self.V195_MAX_REACH,n+1))
+
+    def _v195_escape_dir(self,plan,d,board,body,grow,gd,hd0,gap,cm,edible,hh,fhd):
+        """The escape must be free at every cell the server may be on when it lands: from the first cell past the key
+        in flight (the game paused at the last real head) to ``hh`` (it ran on). Else the other side when that one is;
+        else the planner's side (free at ``hh``: the run-on case, 89 % of freezes)."""
+        from . import flow_simple as fs
+        lo=0
+        for n in range(hh,-1,-1):
+            w=self._v19_walk(board,body,grow,gd,hd0,gap,cm,n,edible)
+            if w is None or w[1]!=fhd:
+                lo=n+1
+                break
+        lo=min(lo,hh)
+
+        def free_all(dd):
+            for n in range(lo,hh+1):
+                w=self._v19_walk(board,body,grow,gd,hd0,gap,cm,n,edible)
+                if w is None:
+                    return False
+                b,hd,_g,gr,_f,_l=w
+                if dd in (hd,fs.OPP[hd]):
+                    return False
+                nb=board.step(b[0],dd)
+                if nb is None or fs._free_step(b,gr).get(nb,0)>1:
+                    return False
+            return True
+        if free_all(d):
+            self.flow_v195_both=getattr(self,'flow_v195_both',0)+1
+            return plan,'safe if paused or ran on'
+        sides=[od for od in ('u','r','d','l') if od!=d and free_all(od)]
+        if self.FREEZE_KEYS_V198 and len(sides)>1:
+            w=self._v19_walk(board,body,grow,gd,hd0,gap,cm,hh,edible)
+            if w is not None:       # v19.8 (c): the free side with the most room at the run-on cell
+                sides.sort(key=lambda od:self._v198_side_room(board,w[0],w[3],od),reverse=True)
+        for od in sides:
+            self.flow_v195_side_swaps=getattr(self,'flow_v195_side_swaps',0)+1
+            return Plan(self._CORE_DIR[od],(),plan.reason),'other side: safe if paused or ran on'
+        self.flow_v195_ranon_only=getattr(self,'flow_v195_ranon_only',0)+1
+        return plan,'safe if it ran on only'
+
+    def _v195_send(self,state,now,changed,ep,plan,p,fb,fhd,hh,urgent,board,body,pend,gd,hd0,gap0,cm,edible,fc):
+        """v19.5, a frozen frame with the run-on walk planned at ``fb`` (walk ``hh``): the escape, or no key."""
+        t=self.timing
+        if not urgent:
+            # the run-on head meets no fatal cell by the server's next move: no key (route turns wait for a real
+            # frame, v19.3)
+            self.flow_v195_holds=getattr(self,'flow_v195_holds',0)+1
+            return Decision(None,'No key while frozen: the run-on head meets no fatal cell yet (v19.5) · '+p.reason,
+                            changed)
+        g=self._v195_grid(ep)
+        # the fatal move is move hh+1: the server holds the head at fb[0] from g[hh+1]
+        target=g[min(hh+1,len(g)-1)]+self.V195_HOLD_AIM_S-self._v195_lead()
+        if self.AFTER_DEATH_ESCAPE_V196 and ep.get('esc') is None and self._v196_late_death(body,board,now):
+            # v19.6 (deaths.md: 172405 'l' for (15,4), 135611 'r' for (9,6)): the last route key's cell is behind the
+            # drawn head with no turn there, and that turn from the drawn head is fatal: it landed late into the
+            # bar, the freeze is the death hold (the escapes at 371.47 / 179.79 went into it)
+            self.flow_v196_dead_holds=getattr(self,'flow_v196_dead_holds',0)+1
+            return Decision(None,'No escape: the last turn key landed late into a fatal cell (death hold) (v19.6) · '
+                            +p.reason,changed)
+        if (self.AFTER_DEATH_ESCAPE_V196 and ep.get('esc') is None
+                and now-target>self.V196_HOLD_LEFT_S):
+            # v19.6: a key sent now
+            # reaches the server more than the hold after its fatal move: the snake has hit the cell (a death hold
+            # the freeze detector cannot tell from a freeze) or the walk is wrong; no escape
+            self.flow_v196_dead_holds=getattr(self,'flow_v196_dead_holds',0)+1
+            return Decision(None,f'No escape: the server hold at {fb[0]} is over (death hold?) (v19.6) · '+p.reason,
+                            changed)
+        from .flow_timing import PRECISE_FRAME_MULT
+        if target-now>=PRECISE_FRAME_MULT*(t.frame_ms/1000.0):
+            self.flow_v195_timed=getattr(self,'flow_v195_timed',0)+1
+            if self.PF_GATE_V199:
+                # v19.9 B1 (b): keep the escape as it would go out, in case the freeze ends before its time
+                try:
+                    plan2,why2=self._v195_escape_dir(plan,p.direction,board,body,pend,gd,hd0,gap0,cm,edible,hh,fhd)
+                    kd2=self._CORE_HD.get(plan2.direction,p.direction)
+                    ep['timed']=dict(kd=kd2,cell=fb[0],target=target,t=now,plan=plan2,why=why2,fc=fc,hd=gd,
+                                     hds=(gd,fhd))
+                except Exception:
+                    self.flow_v199_errors=getattr(self,'flow_v199_errors',0)+1
+            return Decision(None,f'Escape at {fb[0]} timed into the server hold (v19.5; {1000*(target-now):.0f} ms)',
+                            changed)
+        plan,why=self._v195_escape_dir(plan,p.direction,board,body,pend,gd,hd0,gap0,cm,edible,hh,fhd)
+        kd=self._CORE_HD.get(plan.direction,p.direction)
+        if t.pending and ep.get('inflight') is not None:
+            ep['esc_k1']=ep['inflight'][:2]     # v19.8: the escape goes out behind an unconfirmed key (client drop risk)
+        if t.pending:
+            # the key in flight is taken as landed (its cell is in the walk); the escape becomes the tracked key
+            t.clear_pending()
+            if getattr(t,'_chain',None) is not None:
+                t._chain=None
+            self.flow_v195_inflight_landed=getattr(self,'flow_v195_inflight_landed',0)+1
+        self.state=fc               # the run-on head and heading: the key sanity checks and command_sent use them
+        t.last_horizon=hh
+        self._flow_planned=fb[0]
+        self._flow_send_cell=fb[0]
+        self._flow_pair_plan=None
+        self._flow_exit_plan=None
+        self._v19_key=(kd,fb[0])
+        self._v19_commit=None
+        ep['esc']=(kd,fb[0],now)
+        self.flow_v19_keys=getattr(self,'flow_v19_keys',0)+1
+        self.flow_v195_escapes=getattr(self,'flow_v195_escapes',0)+1
+        dec=self._issue(plan,f'In-freeze escape at {fb[0]} into the server hold (v19.5; {why}) · '+p.reason,changed)
+        if target>now:
+            dec.post_at=target
+        return dec
+
+    V196_LATE_KEY_S=1.0
+
+    def _v196_late_death(self,body,board,now):
+        """v19.6: the last route key (dir, cell, t) passed unturned, and its turn from the drawn head is fatal."""
+        lk=getattr(self,'_v196_lastkey',None)
+        if lk is None or body is None or len(body)<3 or board is None:
+            return False
+        d,P,kt=lk
+        if now-kt>self.V196_LATE_KEY_S or P not in body[1:]:
+            return False
+        i=body.index(P)
+        if self._v19_dir(P,body[i-1],99,99,False)==d:
+            return False                    # the turn shows at its cell: it landed
+        if any(self._v19_dir(body[j+1],body[j],99,99,False)==d for j in range(0,i)):
+            return False                    # it turned after its cell (a late but free landing)
+        nb=board.step(body[0],d)
+        return nb is None or nb in set(body[1:-1])
+
+    def _v195_guarded(self,body,now,state=None):
+        """v19.5: after the resume, the in-freeze escape is the key in flight until it shows (or is acknowledged)."""
+        g=getattr(self,'_v195_guard',None)
+        if g is None:
+            return False
+        d,P,_ts=g['esc']
+        shown=False
+        if P in body[1:]:
+            i=body.index(P)
+            shown=self._v19_dir(P,body[i-1],99,99,False)==d
+        if self.FREEZE_KEYS_V198:
+            # v19.8: the drawn head sprite turns with the key on the client before the server takes it, so the timing's
+            # acknowledgement is no proof here (055304: four keys in 120 ms); the escape shows in the body or the
+            # guard times out. An escape sent behind an unconfirmed key K1 was probably dropped by the client (4 of 7
+            # live, all deaths): once K1's turn shows, the client sends again, so the key is decided again now.
+            if self.RESEND_LIMIT_V199:
+                # v19.9 B2 (034629): a catch-up frame drew the escape's turn two cells before its cell; only a turn
+                # within a cell of the escape's cell is the escape on screen
+                seen=self._v199_turn_near(body,d,P)
+            else:
+                seen=self._v198_turn_shown(body,d)
+            if shown or now>g['until'] or seen:
+                self._v195_guard=None
+                return False
+            k1=g.get('k1')
+            if k1 is not None and self._v198_turn_shown(body,k1[0]) and self.RESEND_LIMIT_V199:
+                # v19.9 B2: the client probably dropped the escape behind K1: send THE SAME key once (no new
+                # decision on a catch-up frame: 030002), and only while its cell is still ahead of the drawn head
+                self._v195_guard=None
+                self._v199_resend=(d,P,now)
+                self.flow_v198_resends=getattr(self,'flow_v198_resends',0)+1
+                pf=getattr(self,'_v198_pf',None)
+                if pf is not None:
+                    pf['ok']=True
+                    pf['key']=None
+                return False
+            if k1 is not None and self._v198_turn_shown(body,k1[0]):
+                self._v195_guard=None
+                self._v198_resend=now
+                self.flow_v198_resends=getattr(self,'flow_v198_resends',0)+1
+                pf=getattr(self,'_v198_pf',None)
+                if pf is not None:
+                    pf['ok']=True
+                    pf['key']=None
+                return False
+            self.flow_v195_guard_holds=getattr(self,'flow_v195_guard_holds',0)+1
+            return True
+        if now>g['until'] or getattr(self.timing,'acknowledged',0)>g['ack'] or shown:
+            self._v195_guard=None
+            return False
+        self.flow_v195_guard_holds=getattr(self,'flow_v195_guard_holds',0)+1
+        return True
+
+    # v19.8 FREEZE_KEYS_V198. (a) For V198_PF_S
+    # after a display freeze (V198_PF_MIN_FREEZE_S or longer): no key until one consistent moving frame (the head one
+    # cell on from the last drawn head, the body behind it, not a jump, no board loss in the last V198_PF_CLEAN_S) or a
+    # head still for V198_PF_STILL_T ticks (a server hold); then one key at a time until its turn shows in the drawn
+    # body (or V198_PF_CONFIRM_S / _T ticks): the catch-up frames draw the head sprite turned before the server takes
+    # the key, and v19.7 sent a key on each of them (003007, 013943, 030234, 053058, 055304). (b) An in-freeze escape
+    # sent behind an unconfirmed key K1 is decided again on the first frame that shows K1's turn (014309, 015452,
+    # 031919, 032313, 081233: the client dropped it) instead of being "the key in flight". (c) An escape that must
+    # leave the planner's side takes the free side with the most room (003007), not the first in u/r/d/l order.
+    FREEZE_KEYS_V198=True
+    V198_PF_MIN_FREEZE_S=0.1
+    V198_PF_S=1.0
+    V198_PF_CLEAN_S=0.1
+    V198_PF_STILL_T=0.6
+    V198_PF_CONFIRM_S=0.45
+    V198_PF_CONFIRM_T=3.0
+
+    # ------------------------------------------------------------------ v19.9
+    # B1 PF_GATE_V199: the v19.8 post-freeze gate held the needed turn.
+    # (a) "no key until a consistent moving frame" is not applied while a wall, bar or body cell is within
+    #     V199_DANGER_CELLS (+ the v19.4 backlog) straight ahead of the drawn head: the decision runs (v19.4 only lets an
+    #     urgent escape out on the catch-up frames anyway);
+    # (b) an in-freeze escape v19.5 had TIMED (post_at) but the freeze ended first is sent when its time comes, on
+    #     the post-freeze frames, a board-loss frame included (145905, 004345, 005353, 012807, 050405, 054103, 060013);
+    # (c) "one key at a time" is released at once when the held key is a reversal or the heading itself (it can never
+    #     show in the body: 232148).
+    PF_GATE_V199=True
+    V199_DANGER_CELLS=2
+    # B2 RESEND_LIMIT_V199 (class B: 030002, 034629, 004618, 033020): the v19.8 (b) re-send window lets ONE key out and
+    # only on a frame that is not a catch-up/jump frame and whose head has not reached the escape cell; a post-freeze
+    # "consistent" frame must not draw a turn no key of ours explains (034629: a fake turn on the catch-up frame);
+    # under the lightning boost, after an unchained key the next key waits until that key's turn shows in the body
+    # (or V199_SPEED_ONEKEY_T ticks), so a target flip-flop cannot send l, d, l, u in 160-240 ms.
+    RESEND_LIMIT_V199=True
+    V199_SPEED_TICK_S=0.13
+    V199_SPEED_ONEKEY_T=3.0
+    # B3 TRUE_LEN_V199 (class D: 011624, 045939, 045141): the planner's pending growth also counts (a) a growth run (the
+    # drawn tail end still while the head moved >= 2 cells: +min(run - 1, V199_GROW_CAP)), (b) a food that was on the
+    # head's cell within V199_FOOD_MEM_S and is gone with no growth seen yet (eaten under the head sprite: +1), and (c)
+    # a drawn length below the longest length seen on two consecutive frames in the last V199_LEN_MEM_S (no scissors).
+    TRUE_LEN_V199=True
+    V199_GROW_CAP=3
+    V199_FOOD_MEM_S=0.4
+    V199_LEN_MEM_S=1.0
+    # B4 PAIR_RESEND_V199 (class F: 021457, 025547, 062838, 023038, 220235): a chained K2 whose pair shows K1 turned but
+    # K2 not (its cell passed straight, or the head held at it facing a fatal cell) is lost: the key in flight is
+    # cleared so the decision escapes now instead of "Waiting for visual turn acknowledgement" (the U-turn pair rule is
+    # flow_simple.PAIR_UTURN_V199).
+    PAIR_RESEND_V199=True
+    # A3 SURVIVE_COMBO_V199 (220921: x2 combo still open at T10; survive drew no more cards): no T10 survive while the
+    # round's combo is open (fewer than three extras eaten, all extra50) and the round was joined from its start.
+    SURVIVE_COMBO_V199=True
+
+    def _v199_danger(self,state,body,items):
+        """B1: a wall, bar, obstacle sprite or body cell within V199_DANGER_CELLS (+ the v19.4 backlog) straight ahead
+        of the drawn head (time-aware body)."""
+        if len(body)<2 or state is None:
+            return False
+        from . import flow_simple as fs
+        w,h=state.width,state.height
+        wrap=bool(getattr(state,'wrap',False))
+        d=self._v19_dir(body[1],body[0],w,h,wrap) or self._CORE_HD.get(state.direction)
+        if d is None:
+            return False
+        n=self.V199_DANGER_CELLS
+        s=getattr(self,'_v194',None)
+        if s is not None:
+            try:
+                n+=min(4,self._v194_backlog(self._now))
+            except Exception:
+                pass
+        obs=set(tuple(c) for c in state.obstacles)|{tuple(c) for c,k in (items or {}).items() if k in fs.OBSTACLE_KINDS}
+        free=fs._free_step(body,0)
+        x,y=body[0];dx,dy=fs.DIRS[d]
+        for k in range(1,n+1):
+            x,y=x+dx,y+dy
+            if wrap:
+                x,y=x%w,y%h
+            elif not (0<=x<w and 0<=y<h):
+                return True
+            if (x,y) in obs or free.get((x,y),0)>k:
+                return True
+        return False
+
+    def _v199_timed_due(self,now,state):
+        """B1 (b): the escape v19.5 timed in the freeze, due now; None when there is none (or it is void)."""
+        tm=getattr(self,'_v199_timed',None)
+        if tm is None:
+            return None
+        if now-tm['target']>self.V196_HOLD_LEFT_S or now-tm['t']>2.0:
+            self._v199_timed=None
+            return None
+        if state is not None and state.snake and len(state.snake)>1:
+            body=tuple(tuple(c) for c in state.snake)
+            gd=self._v19_dir(body[1],body[0],state.width,state.height,bool(state.wrap))
+            if gd is not None and gd!=tm['hd']:
+                self._v199_timed=None           # the drawn snake turned (another key, or our escape landed)
+                return None
+            if tm['cell'] in body[1:]:
+                self._v199_timed=None           # the drawn head is past the escape cell: the hold is over
+                return None
+        fr=(self.timing.frame_ms/1000.0) if self.timing is not None else 0.033
+        if now<tm['target']-0.5*fr:
+            return None
+        return tm
+
+    def _v199_send_timed(self,tm,now,changed,state):
+        """B1 (b): send the stored in-freeze escape (as _v195_send does) and guard it as the key in flight."""
+        t=self.timing
+        self._v199_timed=None
+        if t.pending:
+            t.clear_pending()
+            if getattr(t,'_chain',None) is not None:
+                t._chain=None
+        if state is None:
+            self.state=tm['fc']
+        self._flow_planned=tm['cell']
+        self._flow_send_cell=tm['cell']
+        self._flow_pair_plan=None
+        self._flow_exit_plan=None
+        self._v19_key=(tm['kd'],tm['cell'])
+        self._v19_commit=None
+        self._v196_lastkey=(tm['kd'],tm['cell'],now)
+        self._v195_guard={'esc':(tm['kd'],tm['cell'],now),'until':now+self.V195_GUARD_S,
+                          'ack':getattr(t,'acknowledged',0),'k1':None,'v199':True}
+        self.flow_v19_keys=getattr(self,'flow_v19_keys',0)+1
+        self.flow_v199_timed_sent=getattr(self,'flow_v199_timed_sent',0)+1
+        dec=self._issue(tm['plan'],f'Post-freeze: the in-freeze escape at {tm["cell"]} timed into the server hold '
+                        f'(v19.9; {tm["why"]})',changed)
+        if tm['target']>now:
+            dec.post_at=tm['target']
+        return dec
+
+    def _v199_k2_lost(self,body,now,state):
+        """B4: the chained pair's K1 turned and K2 provably did not (its cell passed straight, or the head is held
+        at it facing a fatal cell)."""
+        pr=getattr(self,'_v198_pair',None) or getattr(self,'_v199_pair',None)
+        if pr is None or len(body)<3:
+            return False
+        c1,c2,nx=pr['c1'],pr['c2'],pr['nxt']
+        if now-pr['t']>2.0:
+            self._v199_pair=None
+            return False
+        k1=c1 in body[1:] and body[body.index(c1)-1]==c2
+        if not k1:
+            return False
+        t=self.timing
+        T=((t.tick_ms or 190.0)/1000.0) if t is not None else 0.19
+        lat=((t.latency_ms or 90.0)/1000.0) if t is not None else 0.09
+        if c2 in body[2:] and now-pr['t']>lat+2.0*T:
+            i=body.index(c2)
+            if all(self._v19_dir(body[j+1],body[j],99,99,False)!=pr['d2'] for j in range(i)):
+                return True                     # two cells past K2's cell with no K2 turn (a late K2 turns one past)
+        if body[0]==c2:
+            if now-pr['t']>lat+1.5*T:
+                from . import flow_simple as fs
+                d1=pr['d1']
+                dx,dy=fs.DIRS[d1]
+                a=(c2[0]+dx,c2[1]+dy)
+                obs=set(tuple(c) for c in state.obstacles)
+                if (not (0<=a[0]<state.width and 0<=a[1]<state.height) or a in obs or a in set(body[1:-1])):
+                    return True                 # held at K2's cell facing a fatal cell: K2 never arrived
+        return False
+
+    def _v199_resend_key(self,body,now,changed,state):
+        """B2: the one re-send of an in-freeze escape dropped behind K1: the same key, while its cell is ahead."""
+        d,P,t0=self._v199_resend
+        self._v199_resend=None
+        if now-t0>0.3 or len(body)<2 or self._v198_turn_shown(body,d):
+            return None
+        gd=self._v19_dir(body[1],body[0],state.width,state.height,bool(state.wrap))
+        if gd is None or d==gd or P in body[1:]:
+            return None                         # landed, or its cell is behind the head (the hold is over)
+        if P!=body[0] and not self._v19_ahead(body[0],gd,P,6,state.width,state.height,bool(state.wrap)):
+            return None
+        from .flow_simple import OPP as _OPP
+        if d==_OPP[gd]:
+            return None
+        self._flow_planned=P
+        self._flow_send_cell=P
+        self._flow_pair_plan=None
+        self._flow_exit_plan=None
+        self._v19_key=(d,P)
+        self._v19_commit=None
+        self._v196_lastkey=(d,P,now)
+        self.flow_v19_keys=getattr(self,'flow_v19_keys',0)+1
+        self.flow_v199_resends=getattr(self,'flow_v199_resends',0)+1
+        return self._issue(Plan(self._CORE_DIR[d],(),'re-send'),
+                           f'Re-send of the in-freeze escape at {P} (dropped behind the key before it; v19.9)',changed)
+
+    def _v199_turn_near(self,body,d,P,n=3):
+        """B2: the drawn body's last ``n`` moves include a turn in direction ``d`` made within one cell of ``P``."""
+        for j in range(min(n,len(body)-1)):
+            if self._v19_dir(body[j+1],body[j],99,99,False)==d:
+                c=body[j+1]
+                prev=self._v19_dir(body[j+2],body[j+1],99,99,False) if j+2<len(body) else None
+                if prev!=d and abs(c[0]-P[0])+abs(c[1]-P[1])<=1:
+                    return True
+        return False
+
+    def _v199_speed_cancel(self,kd,now,tick,urgent,wall):
+        """B2 (004618, 033020): under the boost, no key back to the heading the last key turned from while that key may
+        still be landing (a target flip-flop, not a plan)."""
+        if not self.RESEND_LIMIT_V199 or urgent or wall or tick>=self.V199_SPEED_TICK_S:
+            return False
+        k1=getattr(self,'_v199_k1',None)
+        if k1 is None:
+            return False
+        kd1,pre,kt=k1
+        t=self.timing
+        lat=((t.latency_ms or 90.0)/1000.0) if t is not None else 0.09
+        if now-kt<lat+tick and kd==pre and kd!=kd1:
+            self.flow_v199_speed_cancel=getattr(self,'flow_v199_speed_cancel',0)+1
+            return True
+        return False
+
+    def _v199_fake_turn(self,prev2,prev,head,now):
+        """B2: a drawn one-cell turn (prev2 -> prev -> head) that no key of ours in the last 1.2 s explains."""
+        if prev2 is None or prev is None:
+            return False
+        m0=self._v19_dir(prev2,prev,99,99,False)
+        m1=self._v19_dir(prev,head,99,99,False)
+        if m0 is None or m1 is None or m0==m1:
+            return False
+        esc=getattr(self,'_v199_esc',None)
+        if esc is not None and now-esc[2]<=1.5 and m1==esc[0]:
+            P=esc[1]
+            # 034629: the catch-up frame drew the escape's turn two cells before its cell (the real turn came later)
+            return abs(prev[0]-P[0])+abs(prev[1]-P[1])>=2
+        try:
+            for kt,kd in self._v196_keys():
+                if kd==m1 and -0.05<=now-kt<=1.2:
+                    return False
+        except Exception:
+            return False
+        return True
+
+    def _v199_len_observe(self,state,now):
+        """B3: the drawn length history, the growth run (tail end still while the head moves) and food memory."""
+        sn=state.snake
+        if not sn:
+            return
+        from collections import deque
+        n=len(sn)
+        L=getattr(self,'_v199_lens',None)
+        if L is None or n<=2:
+            L=self._v199_lens=deque()
+            self._v199_run=0
+        L.append((now,n))
+        while L and now-L[0][0]>self.V199_LEN_MEM_S:
+            L.popleft()
+        head,tail=tuple(sn[0]),tuple(sn[-1])
+        ph=getattr(self,'_v199_ph',None)
+        if ph is not None and head!=ph:
+            if tail==self._v199_pt and n>self._v199_pn:
+                self._v199_run=getattr(self,'_v199_run',0)+1
+            elif tail!=self._v199_pt:
+                self._v199_run=0
+        self._v199_ph,self._v199_pt,self._v199_pn=head,tail,n
+        fm=getattr(self,'_v199_food',None)
+        if fm is None:
+            fm=self._v199_food={}
+        for c in state.food:
+            fm[tuple(c)]=(now,n)
+        for c in [c for c,v in fm.items() if now-v[0]>self.V199_FOOD_MEM_S]:
+            del fm[c]
+        self._v199_food_prev=getattr(self,'_v199_food_cur',frozenset())
+        self._v199_food_cur=frozenset(tuple(c) for c in state.food)
+
+    def _v199_pend(self,state,body,now,pend):
+        """B3: the planner's pending growth with the true length (see TRUE_LEN_V199)."""
+        n=len(body)
+        if n<=2:
+            return pend
+        g_len=0
+        if now-getattr(self,'_flow_len_scissors_t',-1e9)>self.V199_LEN_MEM_S+0.5:
+            L=list(getattr(self,'_v199_lens',()) or ())
+            best=0
+            for (_t1,n1),(_t2,n2) in zip(L,L[1:]):
+                best=max(best,min(n1,n2))
+            g_len=max(0,best-n)
+        run=getattr(self,'_v199_run',0) or 0
+        g_run=min(run-1,self.V199_GROW_CAP) if run>=2 else 0
+        g_food=0
+        fm=getattr(self,'_v199_food',None) or {}
+        cur=getattr(self,'_v199_food_cur',frozenset())
+        prv=getattr(self,'_v199_food_prev',frozenset())
+        for c in body[:2]:
+            v=fm.get(c)
+            if v is not None and c not in cur and c not in prv and now-v[0]<=self.V199_FOOD_MEM_S and n<=v[1]:
+                g_food=1                        # eaten under the head sprite, no growth drawn yet
+                break
+        out=max(pend,g_len)+max(g_run,g_food)
+        if out>pend:
+            self.flow_v199_len_adds=getattr(self,'flow_v199_len_adds',0)+1
+        return out
+
+    def _v198_turn_shown(self,body,d,n=3):
+        """The drawn body's last ``n`` moves include one in direction ``d``."""
+        for j in range(min(n,len(body)-1)):
+            if self._v19_dir(body[j+1],body[j],99,99,False)==d:
+                return True
+        return False
+
+    def _v198_pf_start(self,state,now):
+        fz=getattr(self,'_flow_fz_ep_s',0.0) or 0.0
+        if fz<self.V198_PF_MIN_FREEZE_S:
+            return
+        head=state.snake[0] if state.snake else None
+        self._v198_pf={'t0':now,'until':now+self.V198_PF_S,'ok':False,'key':None,'prev':None,'still':(head,now)}
+        self.flow_v198_pf=getattr(self,'flow_v198_pf',0)+1
+
+    def _v198_pf_observe(self,state,now):
+        pf=self._v198_pf
+        if now>pf['until'] and pf['key'] is None:
+            self._v198_pf=None
+            return
+        if not state.snake:
+            return
+        head=state.snake[0]
+        prev,pf['prev']=pf['prev'],head
+        if pf['ok']:
+            return
+        lost=getattr(self,'_v198_lost_t',None)
+        clean=lost is None or now-lost>=self.V198_PF_CLEAN_S
+        if head!=pf['still'][0]:
+            pf['still']=(head,now)
+        elif clean:
+            T=((self.timing.tick_ms or 190.0)/1000.0) if self.timing is not None else 0.19
+            if now-pf['still'][1]>=self.V198_PF_STILL_T*T:
+                pf['ok']=True                           # a still head: the server hold (no catch-up to misread)
+                return
+        prev2=pf.get('prev2')
+        if head!=prev:
+            pf['prev2']=prev
+        if (prev is not None and head!=prev and clean and abs(head[0]-prev[0])+abs(head[1]-prev[1])==1
+                and (len(state.snake)==1 or tuple(state.snake[1])==tuple(prev))    # a head alone: level start
+                and not getattr(state,'jumped',False) and not getattr(state,'display_frozen',False)):
+            if self.RESEND_LIMIT_V199 and self._v199_fake_turn(prev2,prev,head,now):
+                self.flow_v199_fake_turns=getattr(self,'flow_v199_fake_turns',0)+1
+                return                                  # v19.9 B2: a turn no key of ours explains (034629)
+            pf['ok']=True
+
+    def _v198_pf_sent(self,direction,now):
+        pf=self._v198_pf
+        if now>pf['until']+0.05:
+            return
+        d={'up':'u','right':'r','down':'d','left':'l'}.get(getattr(direction,'value',direction))
+        if d is None:
+            return
+        T=((self.timing.tick_ms or 190.0)/1000.0) if self.timing is not None else 0.19
+        pf['key']=(d,now,max(self.V198_PF_CONFIRM_S,self.V198_PF_CONFIRM_T*T))
+
+    def _v198_pf_gate(self,body,now,state=None,items=None):
+        """The reason no key goes out on this post-freeze frame, or None (see FREEZE_KEYS_V198)."""
+        pf=getattr(self,'_v198_pf',None)
+        if pf is None:
+            return None
+        rs=getattr(self,'_v198_resend',None)
+        if rs is not None and now-rs<0.15:
+            return None                                 # (b): decided again now that K1 shows
+        k=pf['key']
+        if k is not None:
+            d,t0,lim=k
+            from .flow_simple import OPP as _OPP
+            gd=self._v19_dir(body[1],body[0],99,99,False) if len(body)>1 else None
+            if self._v198_turn_shown(body,d) or now-t0>lim:
+                pf['key']=None
+            elif self.PF_GATE_V199 and gd is not None and d==_OPP[gd]:
+                pf['key']=None                          # v19.9 B1 (c): a reversal never shows in the body
+                self.flow_v199_pf_rev=getattr(self,'flow_v199_pf_rev',0)+1
+            else:
+                self.flow_v198_pf_holds=getattr(self,'flow_v198_pf_holds',0)+1
+                return 'Post-freeze: one key at a time, the last one\'s turn is not in the body yet (v19.8)'
+        if now>pf['until']:
+            self._v198_pf=None
+            return None
+        if not pf['ok']:
+            if self.PF_GATE_V199 and state is not None and self._v199_danger(state,body,items):
+                # v19.9 B1 (a): a fatal cell close ahead: no wait for a clean frame (v19.4 escapes urgently only)
+                self.flow_v199_pf_danger=getattr(self,'flow_v199_pf_danger',0)+1
+                return None
+            self.flow_v198_pf_waits=getattr(self,'flow_v198_pf_waits',0)+1
+            return 'Post-freeze: no key until a consistent moving frame (v19.8)'
+        return None
+
+    def _v198_side_room(self,board,b,gr,od):
+        """(tail reachable, region) after one move ``od`` from the walk state (body ``b``, growth ``gr``)."""
+        from . import flow_simple as fs
+        r=fs.simulate(board,b,gr,[od],{})
+        if r is None:
+            return (False,-1)
+        nb,ngr,_e=r
+        try:
+            ok,reg,_ts=fs.room(board,nb,ngr,od,fs._gap_after(fs.MIN_TURN_GAP,None,od))
+        except Exception:
+            return (False,-1)
+        return (bool(ok),reg)
+
+    def _v195_resume(self,now):
+        """The first moving frame after a freeze: the episode ends; an escape sent in it is guarded."""
+        ep=getattr(self,'_v195_ep',None)
+        self._v195_ep=None
+        if ep is not None and ep.get('esc') is not None:
+            self._v199_esc=ep['esc']            # v19.9 B2: the fake-turn check (_v199_fake_turn)
+            self._v195_guard={'esc':ep['esc'],'until':now+self.V195_GUARD_S,
+                              'ack':getattr(self.timing,'acknowledged',0),'k1':ep.get('esc_k1')}
+        elif self.PF_GATE_V199 and ep is not None and ep.get('timed') is not None:
+            self._v199_timed=ep['timed']        # v19.9 B1 (b): sent when its time comes (_v199_timed_due)
+            self.flow_v199_timed_handover=getattr(self,'flow_v199_timed_handover',0)+1
+
+    # v19.1: True = turns 3 moves apart while the tick is under 130 ms (flow_simple.gap_for_tick). Off: replayed on the
+    # live L4 death window it turned a 6-move route into 14 (321.63 s); a gap-2 turn missed at a boosted tick lands one
+    # cell late (+2 moves), cheaper than the planned detours.
+    V19_FAST_GAP=False
+    V191_HOLD_PHASE_RESET=True      # v19.1: restart the tick-phase fit after a key sent into the server's hold
+    V19_SOFT_WALL_S=8.0             # v19.1: after a helmet pickup, walls count as soft (no forced turn) this long
+
+    def _flow_simple_decide(self,state,now,changed,blind,items):
+        """v19.1: the v19 decision with the turn spacing the key pipeline can execute at the current tick."""
+        from . import flow_simple as fs
+        t=self.timing
+        tick_s=((t.tick_ms or 190.0)/1000.0) if t is not None else None
+        n=fs.gap_for_tick(tick_s) if self.V19_FAST_GAP else 2
+        self.flow_v19_gap=n
+        if fs.FREE_PAIR_TP and not self.PAIR_CHAIN_TP:
+            # v19.7: turn pairs are planned only with their chained second key (turnpair report: without it only
+            # 74-93 % of pairs land at normal speed, 14-47 % boosted)
+            fs._set_free_pair(False)
+            try:
+                with fs.turn_gap(n):
+                    return self._flow_simple_decide_v19(state,now,changed,blind,items)
+            finally:
+                fs._set_free_pair(True)
+        with fs.turn_gap(n):
+            return self._flow_simple_decide_v19(state,now,changed,blind,items)
+
+    def _flow_simple_decide_v19(self,state,now,changed,blind,items):
+        from . import flow_simple as fs
+        t=self.timing
+        if not hasattr(self,'_v19_commit'):
+            self._v19_reset()
+        if not state.snake:
+            return Decision(None,'No snake',changed)
+        if self.RESTART_GATE_V1910 or self.RESTART_LOG_V1910:
+            dec=self._v1910_restart(state,now,changed,blind)
+            if dec is not None:
+                return dec
+        w,hgt=state.width,state.height
+        wrap=False      # v19: the helmet's wrap is never planned with (it ends without notice: sim seed 106 L3)
+        hd_of=self._CORE_HD
+        # ---- the key in flight: wait for it; when it resolves, keep its cell as a commitment
+        v195=getattr(self,'_v195_on',None)      # v19.5: a frozen frame: the run-on head (its episode record)
+        if v195 is None and not blind:
+            if self.TRUE_LEN_V199:
+                self._v199_len_observe(state,now)
+            if self.PF_GATE_V199 and getattr(self,'_v199_timed',None) is not None:
+                tm=self._v199_timed_due(now,state)
+                if tm is not None:
+                    return self._v199_send_timed(tm,now,changed,state)
+            if (self.PAIR_RESEND_V199 and t.pending and len(state.snake)>2
+                    and self._v199_k2_lost(tuple(tuple(c) for c in state.snake),now,state)):
+                # v19.9 B4: the chained K2 provably did not land: no longer the key in flight; decide (escape) now
+                t.clear_pending()
+                if getattr(t,'_chain',None) is not None:
+                    t._chain=None
+                self._v198_pair=None
+                self._v199_pair=None
+                self._tp_pair=None
+                self.flow_v199_k2_lost=getattr(self,'flow_v199_k2_lost',0)+1
+        if t.pending and v195 is None:
+            if self.PAIR_CHAIN_TP:
+                dec=self._tp_chain(state,now,changed,blind)
+                if dec is not None:
+                    return dec
+            return Decision(None,'Waiting for visual turn acknowledgement',changed)
+        if self.PAIR_CHAIN_TP:
+            self._tp_pair=None
+            self._flow_chain=None           # a chained key decided but never sent is not queued behind a later key
+            # v19.7: no key in flight here, so a chained key (turn pair K2) has landed or is gone. Its flight record
+            # (_flow_note_chain_flight) is expired only by the v18 path's _flow_chain_in_flight, which v19 never
+            # calls: stale, it made _flow_no_reverse block every later key opposite to K2 (sim seed 128 L2: 'r' at
+            # the top wall blocked by a 6 s old chained 'l'; 5 wall deaths in 50 seeds)
+            self._flow_chain_flight=None
+        body=tuple(tuple(c) for c in state.snake)
+        if v195 is None and self.PAIR_CONFIRM_V198 and self._v198_pair_wait(body,now):
+            return Decision(None,'Turn pair: no new key until both turns show (v19.8)',changed)
+        if v195 is None and self.FREEZE_ESCAPE_V195 and self._v195_guarded(body,now,state):
+            return Decision(None,'In-freeze escape (v19.5) not on screen yet: it is the key in flight; no second key',
+                            changed)
+        if v195 is None and self.RESEND_LIMIT_V199 and getattr(self,'_v199_resend',None) is not None:
+            dec=self._v199_resend_key(body,now,changed,state)
+            if dec is not None:
+                return dec
+        if v195 is None and self.FREEZE_KEYS_V198:
+            why=self._v198_pf_gate(body,now,state,items)
+            if why is not None:
+                return Decision(None,why,changed)
+        gd=self._v19_dir(body[1],body[0],w,hgt,bool(state.wrap)) if len(body)>1 else None
+        td=hd_of.get(state.direction) if state.direction is not None else None
+        ts=bool(getattr(state,'turn_seen',False))
+        if gd is None:
+            gd=td
+        if v195 is not None and t.pending:
+            # v19.5: the key in flight counts as landed at its planned cell (it did in all 9 replayed windows)
+            cm=v195['inflight']
+        else:
+            key=self._v19_key
+            if key is not None:
+                self._v19_key=None
+                if td==key[0] or gd==key[0]:
+                    self._v19_commit=(key[0],key[1],now)
+            cm=self._v19_commit
+        if cm is not None:
+            k,P,t0=cm
+            if now-t0>self.V19_COMMIT_S or P in body[1:]:
+                cm=None                                     # passed (the body shows what happened) or too old
+            elif P!=body[0] and not self._v19_ahead(body[0],gd,P,(t.max_horizon or 8)+2,w,hgt,wrap):
+                cm=None
+            if v195 is None or not t.pending:
+                self._v19_commit=cm
+        if not ts and td is not None and gd is not None and td!=gd and td!=fs.OPP[gd]:
+            # the drawn heading is ahead of the body: only our own acknowledged turn explains it
+            if cm is None or cm[0]!=td:
+                self.flow_v19_unconfirmed=getattr(self,'flow_v19_unconfirmed',0)+1
+                return Decision(None,'Heading not confirmed by the body yet; waiting',changed)
+        hd0=td if ts and td is not None else gd
+        # ---- the planning board
+        items=dict(items or {})
+        level=self._flow_level()
+        if level is None:
+            lv=getattr(t,'level',None)
+            level=lv if isinstance(lv,int) and lv>0 else None
+        # an obstacle sprite on a cell the body left less than V19_SOLID_S ago is the tail's fading ghost, not a wall
+        # (the walk read it as a fatal cell ahead and sent late keys: sim seed 104)
+        obs_now=frozenset(tuple(c) for c in state.obstacles)-frozenset(items)
+        vac=getattr(self,'_v19_vacated',None) or {}
+        if not blind:
+            pb=getattr(self,'_v19_prev_body',None)
+            if pb:
+                bs=set(body)
+                for c in pb:
+                    if c not in bs:
+                        vac[c]=now
+            vac={c:t0 for c,t0 in vac.items() if now-t0<self.V19_SOLID_S and c not in set(body)}
+            self._v19_vacated=vac
+            self._v19_prev_body=body
+        base_obs=frozenset(c for c in obs_now if c not in vac)
+        walk_block=set(base_obs)|{c for c,k in items.items() if k in fs.OBSTACLE_KINDS}
+        walk_board=fs.Board(w,hgt,walk_block-set(body),wrap)
+        edible={tuple(c):'food' for c in state.food}
+        for c,k in items.items():
+            if k not in fs.OBSTACLE_KINDS:
+                edible[c]=k
+        pend=self._flow_hidden() if self.FLOW_HIDDEN else 0
+        if self.FLOW_LENGTH_EST:
+            pend=max(pend,getattr(self,'flow_length_gap',0) or 0)
+        if self.TRUE_LEN_V199 and v195 is None and not blind:
+            pend=self._v199_pend(state,body,now,pend)
+        van=self._flow_vanished_ahead(state)
+        for c in van:
+            edible.setdefault(c,'food')
+        self.flow_hidden_tail=pend
+        gap0=fs.start_gap(body,gd,walk_board)
+        # ---- where a key sent now acts: walk the drawn state h cells (the commitment applied at its cell)
+        h=t.prepare(now)
+        v193=bool(getattr(self,'_v193_h0',False))
+        if v193:
+            h=0                 # v19.3: frozen display: the last real head, no dead-reckoned cells
+        if v195 is not None:
+            h=self._v195_reach(now,v195)        # v19.5: the server's run-on moves by the time a key sent now arrives
+        h_steady=h
+        v194=None
+        if not v193 and not blind and self.POSTFREEZE_RESYNC_V194:
+            v194=self._v194_reach(now,h)        # v19.4: inside the post-freeze settle: every cell the server may be on
+            if v194 is not None:
+                h=v194
+        self._flow_h=h
+        walk=None;hh=h
+        while hh>=0:
+            walk=self._v19_walk(walk_board,body,pend,gd,hd0,gap0,cm,hh,edible)
+            if walk is not None:
+                break
+            hh-=1
+        if walk is None:
+            return Decision(None,'No forecast: straight is fatal at once; no key',changed)
+        urgent=hh<h
+        fb,fhd,fgap,fgrow,forced,left=walk
+        grow=fgrow+sum(1 for c in van if c in left)
+        if forced is not None:
+            # the forecast cell is our committed turn's cell: a key now would replace it
+            return Decision(None,f'Turn at {fb[0]} in progress; no key',changed)
+        tick=((t.tick_ms or 190.0)/1000.0)
+        tr=getattr(self,'flow_item_tracker',None)
+        life={}
+        for c,k in items.items():
+            try:
+                life[c]=tr.remaining(c,now) if tr is not None else None
+            except Exception:
+                life[c]=None
+        its={c:k for c,k in left.items() if k!='food'}
+        its.update({c:k for c,k in items.items() if k in fs.OBSTACLE_KINDS})     # freeze / unknown / barrier sprites
+        foods=[c for c,k in left.items() if k=='food' and c in set(tuple(x) for x in state.food)]
+        if blind and self.FLOW_BLIND_UNION and v195 is None:
+            # blind: the snake may have grown in the gap; the tail cells the walk dropped stay occupied (unseen body)
+            base_obs=base_obs|(frozenset(body)-frozenset(fb))
+        # v19.1: the helmet may be on (border seen, or taken less than its longest effect ago): walls wrap, so a turn
+        # at a wall is not a forced (grace-held) turn for the planner
+        soft=bool(state.wrap)
+        if not soft and tr is not None:
+            try:
+                ss=getattr(tr,'shield_since',None)
+                soft=bool(tr.active('shield',now) or (ss is not None and now-ss<self.V19_SOFT_WALL_S))
+            except Exception:
+                soft=False
+        # v19.2 (flow_simple.LEVEL_END_MEAL_V192): the level clock, only near the end (the plan cache stays warm)
+        clk=self._v192_clock_left(now,level)
+        if clk is not None and clk>fs.end_meal_w()+8.0:
+            clk=None
+        clk=self._v1912_clock(clk)
+        # v19.6: the round's combo / triple state (flow_combo.RoundScore196)
+        self._v1910_len=len(fb)+grow
+        skip,surv=self._v196_modes(its)
+        pgrow=grow
+        if self.POSTMEAL_MARGIN_V196:
+            mt=getattr(self,'_v196_meal_t',None)
+            if mt is not None and 0.0<=now-mt<=self.V196_MEAL_MARGIN_TICKS*tick:
+                # v19.6 (134239: the body grew one more than planned after a meal and
+                # the route re-entered its own U at exactly the tail margin): the plans right after a meal count one
+                # more cell of growth (the tail frees a tick later everywhere, the end check included)
+                pgrow=grow+1
+                self.flow_v196_meal_margin=getattr(self,'flow_v196_meal_margin',0)+1
+        # v19.10 (flow_simple.BOOST_STRICT_V1910 / BOOST_FB_LATE_V1910): the lightning is on
+        boost=bool((fs.BOOST_STRICT_V1910 or fs.BOOST_FB_LATE_V1910) and self._flow_speed_active(now))
+        careful=bool(self.CAREFUL_T10_V1910 and self.PLAY_ON_V199 and not surv and self._v1910_t10())
+        ck=(fb,fhd,fgap,pgrow,frozenset(its.items()),frozenset(foods),base_obs,level,wrap,soft,
+            None if clk is None else round(clk,1),skip,surv,boost,careful)
+        cache=self._v19_cache
+        if cache is not None and cache[0]==ck:
+            p=cache[1]
+        else:
+            p=fs.plan(w,hgt,fb,fhd,gap=fgap,obstacles=base_obs,food=foods,items=its,level=level,grow=pgrow,
+                      wrap=wrap,tick_s=tick,life={c:v for c,v in life.items() if v is not None},soft_walls=soft,
+                      clock_left=clk,skip_kinds=skip,survive=surv,boost=boost,careful=careful)
+            if skip and any(k in skip for k in its.values()):
+                if getattr(p,'forced_skip',False):
+                    self.flow_v196_forced_x10=getattr(self,'flow_v196_forced_x10',0)+1
+                    rs=self._v196_round()
+                    if rs is not None:
+                        rs.forced_x10+=1
+                else:
+                    p.reason='combo x50 open: extra10 left (v19.6) · '+p.reason
+            self._v19_cache=(ck,p)
+            self._v19_note(p,fb,fhd,now)
+        fc=replace(state,snake=fb,direction=self._CORE_DIR[fhd],food=frozenset(foods),turn_seen=False,
+                   obstacles=frozenset(state.obstacles)|base_obs)
+        self.flow_forecast=fc
+        if p.direction is None:
+            return Decision(Plan(None,(),p.reason),'No legal move ('+p.reason+'); no key',changed)
+        plan=Plan(self._CORE_DIR[p.direction],tuple(p.path),p.reason)
+        if p.direction==fhd:
+            return Decision(None,'Straight · '+p.reason,changed)
+        nxt=walk_board.step(fb[0],fhd)
+        wall=nxt is None or fs._free_step(fb,grow).get(nxt,0)>1     # straight on from the turn cell is fatal
+        if v195 is not None:
+            return self._v195_send(state,now,changed,v195,plan,p,fb,fhd,hh,urgent,walk_board,body,pend,gd,hd0,gap0,
+                                   cm,edible,fc)
+        if cm is not None and self.V19_COMMIT_WAIT and not urgent and not wall:
+            # the last turn is not yet confirmed by the body: plan, but send the next turn after the confirmation
+            return Decision(None,f'Turn at {fb[0]} waits for the last turn to show · '+p.reason,changed)
+        if v193 and not wall:
+            return Decision(None,'No key while frozen: straight on from the last real head is free (v19.3) · '
+                            +p.reason,changed)
+        if v194 is not None:
+            if not urgent and not wall:
+                # v19.4: the display is still fast-forwarding the server's backlog; the drawn head is behind the server
+                # and the catch-up cell changes give no tick phase: no route key until a fresh steady move anchors it
+                self.flow_v194_holds=getattr(self,'flow_v194_holds',0)+1
+                return Decision(None,'Post-freeze catch-up: no key until a steady move gives the tick phase (v19.4) · '
+                                +p.reason,changed)
+            # a fatal cell inside the reach: escape now (the server holds the snake at a wall or bar until a key
+            # arrives); the turn must also be free where it lands if the game paused (a cell or more earlier)
+            plan=self._v194_escape_dir(plan,p.direction,walk_board,body,pend,gd,hd0,gap0,cm,edible,
+                                        min(h_steady,hh),hh)
+        if blind and not wall and not urgent:
+            self.flow_v19_blind_waits=getattr(self,'flow_v19_blind_waits',0)+1
+            return Decision(None,'No key on a blind frame (planned turn waits for a real frame) · '+p.reason,changed)
+        early=False
+        if len(fb)>1:
+            ec=walk_board.step(fb[1],p.direction)       # the turn one cell early (from the cell before)
+            early=ec is None or (ec in set(fb[2:]) and ec!=fb[-1])
+            if not early:                                # or the cell after it (an early landing into a pocket)
+                ec2=walk_board.step(ec,p.direction)
+                early=ec2 is None or fs._free_step(fb,grow).get(ec2,0)>1
+        aim_wall=wall
+        late_fatal=False
+        if self.LATE_FATAL_AIM_V196 and not wall and not early and nxt is not None:
+            # v19.6 (172405: 'l' for (15,4) landed 8 ms late at (15,3), into the
+            # bar (14,3)): a turn whose one-cell-late landing is fatal and early landing is not gets its own lead,
+            # flow_timing.lead_target_ms(late_fatal=True): the open lead + LEAD_LATE_FATAL_EXTRA_MS (V192's reused
+            # the wall lead T - 10 ms, which is shorter than the open lead)
+            lc=walk_board.step(nxt,p.direction)
+            if lc is None or fs._free_step(fb,grow).get(lc,0)>2:
+                late_fatal=True
+                self.flow_v196_late_aims=getattr(self,'flow_v196_late_aims',0)+1
+        if self.V192_LATE_FATAL_AIM and not wall and not early and nxt is not None:
+            # v19.2 (deaths.md class C: 7 deaths were a turn landing one cell late into a bar beside the turn cell,
+            # straight on free; e.g. 051817 at 536.7, 'r' at (1,8) landed (1,9) into the bar (2,9)): the turn one
+            # cell late is fatal, one cell early is not: aim early in the window as for a wall ahead
+            lc=walk_board.step(nxt,p.direction)
+            if lc is None or fs._free_step(fb,grow).get(lc,0)>2:
+                aim_wall=True
+                self.flow_v192_late_aims=getattr(self,'flow_v192_late_aims',0)+1
+        g_nxt,g_board=nxt,walk_board
+        if (self.HELMET_WRAP_LATE_V198 and nxt is None and not early and len(fb)>1
+                and self._v198_helmet(soft,edible,left)):
+            lf,nw,wb=self._v198_wrap_late(fb,fhd,p.direction,w,hgt,walk_board.blocked,grow)
+            if lf:
+                late_fatal=True
+                aim_wall=False      # no server hold at the wall with the helmet: the late-fatal lead, not the wall's
+                g_nxt,g_board=nw,wb
+                self.flow_v198_wrap_late=getattr(self,'flow_v198_wrap_late',0)+1
+        if not urgent and not v193 and v194 is None and (t.should_wait(now,wall_ahead=aim_wall,early_fatal=early) if early
+                                        else t.should_wait(now,wall_ahead=aim_wall,late_fatal=True) if late_fatal
+                                        else t.should_wait(now,wall_ahead=aim_wall)):
+            sl=t.last_slack_ms
+            return Decision(None,f'Turn timed for {fb[0]} '+(f'(slack {sl:.0f} ms)' if sl is not None
+                                                             else '(waiting for the tick phase)'),changed)
+        if self.LATE_FATAL_GUARD_V197 and late_fatal and not urgent and not v193 and v194 is None:
+            g=self._v197_late_guard(p,fb,fhd,fgap,g_nxt,g_board,grow,aim_wall,w,hgt,base_obs,foods,its,level,pgrow,wrap,
+                                    tick,life,soft,clk,skip,surv,changed)
+            if isinstance(g,Decision):
+                return g
+            if g is not None:
+                p=g                 # the other turn here, whose late and early landings are both free
+                plan=Plan(self._CORE_DIR[p.direction],tuple(p.path),p.reason)
+        kd=self._CORE_HD.get(plan.direction,p.direction) if v194 is not None else p.direction
+        if self._v199_speed_cancel(kd,now,tick,urgent,wall):
+            return Decision(None,'Lightning: no cancel key while the last key may be landing (v19.9) · '+p.reason,
+                            changed)
+        self._v199_k1=(kd,fhd,now)
+        self._flow_planned=fb[0]
+        self._flow_send_cell=fb[0]
+        self._flow_pair_plan=None
+        self._flow_exit_plan=None
+        self._v19_key=(kd,fb[0])
+        self._v196_lastkey=(kd,fb[0],now)     # v19.6 AFTER_DEATH_ESCAPE_V196
+        self._v19_commit=None
+        if not v193 and v194 is None and not blind and kd==p.direction:
+            self._tp_note_pair(p,fb,kd,w,hgt,wrap,now)      # turn pairs: K2 goes out chained (PAIR_CHAIN_TP)
+        self.flow_v19_keys=getattr(self,'flow_v19_keys',0)+1
+        if v194 is not None:
+            self.flow_v194_escapes=getattr(self,'flow_v194_escapes',0)+1
+        dec=self._issue(plan,('Escape from the last real head (v19.3) · ' if v193 else
+                              'Post-freeze escape (v19.4) · ' if v194 is not None else
+                              'Late key · ' if urgent else '')+p.reason,changed)
+        if urgent and self.V191_HOLD_PHASE_RESET and t is not None and hasattr(t,'_pf_raw'):
+            # v19.1: a late key acts on the server's hold at a fatal cell, and the server's tick schedule restarts
+            # from that move. The old cell arrivals no longer give the phase: restart the fit from the next move
+            # (sim seed 101 L4: the next key went out 43 ms early by the pre-hold phase and turned into a bar).
+            t._pf_raw=None
+            self.flow_v191_phase_resets=getattr(self,'flow_v191_phase_resets',0)+1
+        pd=getattr(t,'post_deadline',None)
+        if pd is not None and not urgent and not v193 and v194 is None:
+            dec.post_at=pd(now)
+        return dec
+
+    V192_CLOCK_STALE_S=3.0
+
+    def _v192_clock_left(self,now,level=None):
+        """v19.2: the level clock left, s, from the HUD hint (None = unknown). The hint already counts down from its
+        last read (flow_hud); when it goes blank, the last value keeps counting down for V192_CLOCK_STALE_S (same
+        level only)."""
+        hint=getattr(self,'flow_hud_hint',None) or {}
+        tl=hint.get('time_left') if isinstance(hint,dict) else None
+        if isinstance(tl,(int,float)) and not isinstance(tl,bool) and 0.0<=tl<=200.0:
+            self._v192_tl=(float(tl),now,level)
+            t=getattr(self,'timing',None)
+            if self.CLOCK_FALLBACK_V196 and t is not None:
+                t._v196_end=(level,now+float(tl),now)       # rides on the timing (kept across probes)
+            return float(tl)
+        st=getattr(self,'_v192_tl',None)
+        if st is not None:
+            v,t0,lv=st
+            if lv!=level or now-t0>self.V192_CLOCK_STALE_S:
+                self._v192_tl=None
+            else:
+                return max(0.0,v-(now-t0))
+        if self.CLOCK_FALLBACK_V196:
+            return self._v196_clock_fallback(now,level)
+        return None
+
+    # v19.6 (plan.md section 4.2): a blank HUD clock never disables the level-end guard. First the level end from the
+    # last HUD clock reading of this level (any age), else the level start (timing.level_t0, _flow_level_clock) and
+    # the level's length 30 (L + 1) s (live L1-L4: 63.0/93.0/123.0/153.0 s between level starts, p50 of 124 rounds,
+    # banner included), counted early by V196_CLOCK_MARGIN_S (the guard starts early rather than late).
+    CLOCK_FALLBACK_V196=True
+    V196_CLOCK_MARGIN_S=1.0
+    V196_BANNER_S=2.5               # a HUD level change shows with the banner, this long before the snake moves
+
+    def _v196_clock_fallback(self,now,level=None):
+        t=getattr(self,'timing',None)
+        if t is None:
+            return None
+        end=getattr(t,'_v196_end',None)
+        if end is not None:
+            lv,te,tr=end
+            if (level is None or lv is None or lv==level) and now<=te+2.0 and now-tr<=200.0:
+                self.flow_v196_clock_hud=getattr(self,'flow_v196_clock_hud',0)+1
+                return max(0.0,te-now)
+        t0=getattr(t,'level_t0',None)
+        if t0 is None:
+            return None
+        lv=getattr(t,'level_t0_lv',None) or 1
+        if level is not None and lv!=level:
+            return None
+        if lv==1 and not getattr(t,'level_t0_fresh',True):
+            return None             # joined level 1 mid-way: its start is unknown
+        el=now-t0
+        if lv!=1 and getattr(t,'level_t0_hud',False) and t0>getattr(t,'level_t0_first',t0):
+            el-=self.V196_BANNER_S
+        left=30.0*(lv+1)-el-self.V196_CLOCK_MARGIN_S
+        if left<-2.0:
+            return None
+        self.flow_v196_clock_start=getattr(self,'flow_v196_clock_start',0)+1
+        return max(0.0,left)
+
+    # ------------------------------------------------------------------ v19.6: the round's score state
+    # COMBO50_V196 (plan.md section 4.1): while the round's x50 combo is open (fewer than three extras eaten, all
+    # extra50), every extra10 is an obstacle for the planner (left to expire after 8.0 s; food is eaten meanwhile, it
+    # draws no card while the extra10 holds the slot). Eaten only when no plan leaving it is safe; the combo is then
+    # dead. Once it fired ("done") or died, extra10s are normal targets.
+    # T10_SURVIVE_V196 (section 4.4): after the round's 10th triple, food and the other items are no longer targets
+    # (each point is worth 1/59,049 of one before it); the snake keeps its length and follows its tail. Triples stay
+    # targets (a miscount must not cost one). The level clock runs on regardless of meals (levels are timed).
+    # The state (flow_combo.RoundScore196) rides on the round's flow_planner (kept across probe controllers: level
+    # changes, recoveries; a new round builds a new planner), else on the controller.
+    COMBO50_V196=True
+    T10_SURVIVE_V196=True
+    # v19.9 D1 PLAY_ON_V199 (user, 2026-12-17: "it should js play better not safer"): no T10 survive mode. After the
+    # 10th triple the planner keeps taking every item and food on the shortest clean route (lightning included); the
+    # safety left is the planner's own: the tail (or the room) still reachable after each meal, the late/early landing
+    # checks, and the tail chase only while no safe target exists. The level-end no-meal guard and the extra10 combo
+    # skip (scoring rules) stay. Off: v19.6-v19.9 T10 survive (SURVIVE_TAKE / SURVIVE_COMBO / SURVIVE_MARGIN /
+    # SURVIVE_LATE apply there only).
+    PLAY_ON_V199=False       # D1 gate (freeze model, 100 seeds): 66/100 completed on vs 77/100 off -> off
+    # v19.10 CAREFUL_T10_V1910 (with PLAY_ON_V199): after the round's 10th triple the plans are made with
+    # flow_simple plan(careful=True): every leg avoids turns that must land on their exact tick (one cell late or early
+    # fatal) and turn pairs, when another path exists, and the fallback ranks late-safe / open moves first (the v19.9
+    # survive margin). The targets are the normal ones (food, lightning, every item).
+    CAREFUL_T10_V1910=True        # inert while PLAY_ON_V199 is off
+    # v19.10 PLAYON_MAXLEN_V1910 (with PLAY_ON_V199; 0 = off): after T10 the food is a target only while the snake is
+    # shorter than this (T10 survive above it, back to food V1910_MAXLEN_HYST cells shorter).
+    PLAYON_MAXLEN_V1910=30        # sim E7: cap 30 best (25: 39, 40: 39, 30: 40 of 50 freeze model); inert while PLAY_ON is off
+    V1910_MAXLEN_HYST=3
+    # POSTMEAL_MARGIN_V196: plans within V196_MEAL_MARGIN_TICKS ticks
+    # of a meal (the food set changed) count one more cell of growth (see _flow_simple_decide_v19).
+    # OFF: sim 50 seeds, same completion (43/50), mean 11.61M -> 9.99M; superseded by flow_simple.SELFTRAP_V196
+    # (ROUTE_MARGIN/SAFE_MARGIN apply the tick margin on every route, not only after meals).
+    POSTMEAL_MARGIN_V196=False
+    V196_MEAL_MARGIN_TICKS=6.0
+    # OUTSIDE_INPUT_LOG_V196 (deaths.md class E, 171228): a drawn turn with no bot key of its direction in the
+    # V196_OUTSIDE_KEY_S before it is logged as a recorder event "outside_input" (diagnostics only, no behaviour)
+    OUTSIDE_INPUT_LOG_V196=True
+    V196_OUTSIDE_KEY_S=1.5
+
+    def _v196_round(self):
+        host=self.flow_planner if self.flow_planner is not None else self
+        rs=getattr(host,'round196',None)
+        if rs is None:
+            from .flow_combo import RoundScore196
+            rs=RoundScore196()
+            try:
+                host.round196=rs
+            except Exception:
+                self.round196=rs
+                rs=self.round196
+        return rs
+
+    def _v196_keys(self):
+        host=self.flow_planner if self.flow_planner is not None else self
+        ks=getattr(host,'keys196',None)
+        if ks is None:
+            from collections import deque
+            ks=deque(maxlen=16)
+            try:
+                host.keys196=ks
+            except Exception:
+                self.keys196=ks
+                ks=self.keys196
+        return ks
+
+    def _v196_outside(self,state,now):
+        """OUTSIDE_INPUT_LOG_V196: a drawn one-cell turn with no bot key of its direction shortly before it."""
+        sn=state.snake
+        prev=getattr(self,'_v196_head',None)
+        self._v196_head=sn[0] if sn else None
+        if not sn or prev is None or sn[0]==prev:
+            return
+        dx,dy=sn[0][0]-prev[0],sn[0][1]-prev[1]
+        d={(0,-1):'u',(1,0):'r',(0,1):'d',(-1,0):'l'}.get((dx,dy))
+        last=getattr(self,'_v196_mv',None)
+        self._v196_mv=d
+        if d is None or last is None or d==last or {d,last} in ({'u','d'},{'l','r'}):
+            return
+        for kt,kd in self._v196_keys():
+            if kd==d and 0.0<=now-kt<=self.V196_OUTSIDE_KEY_S:
+                return
+        self.flow_v196_outside=getattr(self,'flow_v196_outside',0)+1
+        try:
+            from . import decision_rec
+            rec=decision_rec.recorder()
+            if rec is not None and getattr(rec,'t0',None) is not None:
+                rec.event('outside_input',cell=list(sn[0]),frm=list(prev),dir=d,was=last,
+                          note='a drawn turn with no bot key of its direction in the last %.1f s (v19.6)'
+                          %self.V196_OUTSIDE_KEY_S)
+        except Exception:
+            pass
+
+    def _v196_update(self,state,items,now,it):
+        if self.OUTSIDE_INPUT_LOG_V196:
+            try:
+                self._v196_outside(state,now)
+            except Exception:
+                self.flow_v196_errors=getattr(self,'flow_v196_errors',0)+1
+        if not (self.COMBO50_V196 or self.T10_SURVIVE_V196):
+            return
+        try:
+            rs=self._v196_round()
+            hint=getattr(self,'flow_hud_hint',None) or {}
+            sc=hint.get('score') if isinstance(hint,dict) else None
+            taken=tuple(getattr(it,'taken',None) or ())[-8:]
+            rs.update(now,items,state.snake,self._flow_level(),sc,taken)     # items: this frame's detection
+        except Exception:
+            self.flow_v196_errors=getattr(self,'flow_v196_errors',0)+1
+
+    # v19.10 RESTART_GATE_V1910 (user: "end the run quicker" when the
+    # score is low at the first triple): flow_combo.RoundScore196.restart_verdict at flow_combo.RESTART_THR_V1910 (the
+    # one threshold: 300 default, 500 best-single-game board, 150 summed board). "abandon": steer into the nearest
+    # wall, bar or body cell (the server holds a fatal move <= 0.3 s, then the round ends) and let the normal death ->
+    # "Incepe din nou" restart start the next game. With the helmet on, walls wrap: only bars and the body count.
+    # RESTART_LOG_V1910: the verdict is computed and counted (flow_v1910_restart_*) even with the gate off.
+    RESTART_GATE_V1910=True       # gate_on sim (100-119): verdict -> death median 1.07 s, max 4.9 s (helmet)
+    RESTART_LOG_V1910=True
+    # v19.12 RESTART_STICKY_KEEP_V1912: live v19.10 had no wrong abandon (13 verdicts,
+    # every s0 equal to the HUD x3 step; the kept 20.85M round re-logged the same "keep" at each level change), but the
+    # gate must never act after the first-triple verdict: a kept round stays kept for the rest of the game.
+    RESTART_STICKY_KEEP_V1912=True
+
+    def _v1910_restart(self,state,now,changed,blind):
+        """v19.10: the restart gate. Returns a Decision while the round is being abandoned, else None."""
+        try:
+            from . import flow_combo as fc
+            rs=self._v196_round()
+            verdict,proj,why=rs.restart_verdict(self._v1910_thr())
+        except Exception:
+            self.flow_v1910_errors=getattr(self,'flow_v1910_errors',0)+1
+            return None
+        if self.RESTART_STICKY_KEEP_V1912:
+            self._v1912_sticky_clear(state)
+        if verdict is None:
+            return None
+        if self.RESTART_STICKY_KEEP_V1912:
+            # v19.12: the verdict latch below is per Controller, and a recovery builds a new one that asks the round
+            # object again. A round once kept (by this planner, i.e. this game) is never abandoned later, even if the
+            # round object was reset by a misread (a HUD level 1 mid-round restarts its T1 search). A fresh game on
+            # the same planner (level 1, a snake of at most 4, the HUD score below 10) clears it.
+            host=self.flow_planner if self.flow_planner is not None else self
+            if verdict=='keep':
+                try:
+                    host._v1912_kept=True
+                except Exception:
+                    self._v1912_kept=True
+            elif getattr(host,'_v1912_kept',False) or getattr(self,'_v1912_kept',False):
+                self.flow_v1912_sticky_keep=getattr(self,'flow_v1912_sticky_keep',0)+1
+                verdict,why='keep','kept earlier this round (v19.12); now: '+why
+        if getattr(self,'_v1910_verdict',None) is None:
+            self._v1910_verdict=(verdict,proj,why,now)
+            setattr(self,'flow_v1910_restart_'+verdict,1)
+            try:
+                from . import decision_rec
+                rec=decision_rec.recorder()
+                if rec is not None and getattr(rec,'t0',None) is not None:
+                    rec.event('restart_gate',verdict=verdict,proj=proj,why=why,
+                              gate=bool(self.RESTART_GATE_V1910))
+            except Exception:
+                pass
+        verdict,proj,why,t0=self._v1910_verdict
+        if verdict!='abandon' or not self.RESTART_GATE_V1910:
+            return None
+        self.flow_v1910_abandon_frames=getattr(self,'flow_v1910_abandon_frames',0)+1
+        self._v199_timed=None                       # no scheduled escape key
+        tag=f'Restart gate (v19.10): {why}; ending the round'
+        if blind or getattr(self,'_v195_on',None) is not None:
+            return Decision(None,tag+' · no key on a blind / frozen frame',changed)
+        t=self.timing
+        if t is not None and t.pending:
+            return Decision(None,tag+' · key in flight',changed)
+        body=tuple(tuple(c) for c in state.snake)
+        if len(body)<2:
+            return Decision(None,tag,changed)
+        w,hgt=state.width,state.height
+        gd=self._v19_dir(body[1],body[0],w,hgt,bool(state.wrap))
+        if gd is None:
+            gd=self._CORE_HD.get(state.direction) if state.direction is not None else None
+        if gd is None:
+            return Decision(None,tag+' · heading unknown',changed)
+        soft=bool(state.wrap)
+        tr=getattr(self,'flow_item_tracker',None)
+        if not soft and tr is not None:
+            try:
+                ss=getattr(tr,'shield_since',None)
+                soft=bool(tr.active('shield',now) or (ss is not None and now-ss<self.V19_SOFT_WALL_S))
+            except Exception:
+                pass
+        obst=frozenset(tuple(c) for c in (state.obstacles or ()))
+        d,k,cells=self._v1910_crash_dir(w,hgt,body,gd,obst,soft)
+        if d is None:
+            self.flow_v1910_no_crash=getattr(self,'flow_v1910_no_crash',0)+1
+            return Decision(None,tag+' · no fatal cell in reach yet (helmet / open board): straight on',changed)
+        if d==gd:
+            return Decision(None,tag+f' · straight on into a fatal cell in {k} moves',changed)
+        self.flow_v1910_crash_keys=getattr(self,'flow_v1910_crash_keys',0)+1
+        return self._issue(Plan(self._CORE_DIR[d],tuple(cells),tag),tag+f' · turn {d}: fatal cell in {k} moves',
+                           changed)
+
+    def _v1912_clock(self,clk):
+        """v19.12 (flow_simple.END_MEAL_TIGHT_V1912): no level clock for the level-end meal guard once the round's
+        10 triples are spent (RoundScore196.t10()): no triple is left to be wiped, and an extra is worth nothing."""
+        from . import flow_simple as fs
+        if clk is None or not fs.END_MEAL_TIGHT_V1912:
+            return clk
+        try:
+            if self._v196_round().t10():
+                self.flow_v1912_t10_noguard=getattr(self,'flow_v1912_t10_noguard',0)+1
+                return None
+        except Exception:
+            self.flow_v196_errors=getattr(self,'flow_v196_errors',0)+1
+        return clk
+
+    def _v1912_sticky_clear(self,state):
+        """v19.12 RESTART_STICKY_KEEP_V1912: forget a kept verdict when a fresh game shows on the same planner."""
+        host=self.flow_planner if self.flow_planner is not None else self
+        if not (getattr(host,'_v1912_kept',False) or getattr(self,'_v1912_kept',False)):
+            return
+        if not self._v1912_fresh_game(state):
+            return
+        try:
+            host._v1912_kept=False
+        except Exception:
+            pass
+        self._v1912_kept=False
+        self.flow_v1912_sticky_cleared=getattr(self,'flow_v1912_sticky_cleared',0)+1
+
+    def _v1912_fresh_game(self,state):
+        """Level 1, a snake of at most LEVEL_START_LEN+1 cells and the HUD score below 10: a new game."""
+        try:
+            hint=getattr(self,'flow_hud_hint',None) or {}
+            sc=hint.get('score') if isinstance(hint,dict) else None
+            return (self._flow_level()==1 and state is not None and len(state.snake or ())<=self.LEVEL_START_LEN+1
+                    and isinstance(sc,int) and not isinstance(sc,bool) and 0<=sc<10)
+        except Exception:
+            return False
+
+    def _v1910_thr(self):
+        """v19.10: the restart threshold: settings.json snake_restart_threshold, else flow_combo.RESTART_THR_V1910
+        (read once per controller, i.e. once per round)."""
+        thr=getattr(self,'_v1910_thr_v',None)
+        if thr is None:
+            from . import flow_combo as fc
+            thr=fc.RESTART_THR_V1910
+            try:
+                from .appinfo import snake_restart_threshold
+                v=snake_restart_threshold()
+                if v is not None:
+                    thr=v
+            except Exception:
+                pass
+            self._v1910_thr_v=thr
+        return thr
+
+    @staticmethod
+    def _v1910_crash_dir(w,hgt,body,gd,obst,soft):
+        """v19.10: the move that reaches a fatal cell (wall unless ``soft``, bar, body still there) soonest: straight
+        on (no key) or a turn (counted from the worse of its on-time and one-cell-late landings, +1). Returns
+        (direction or None, moves, cells)."""
+        D={'u':(0,-1),'r':(1,0),'d':(0,1),'l':(-1,0)}
+        O={'u':'d','d':'u','l':'r','r':'l'}
+        n=len(body)
+        occ={c:n-i for i,c in enumerate(body)}          # a body cell stays occupied this many more ticks
+
+        def step(c,d):
+            x,y=c[0]+D[d][0],c[1]+D[d][1]
+            if soft:
+                return (x%w,y%hgt)
+            return (x,y) if 0<=x<w and 0<=y<hgt else None
+
+        def fatal(c,k):
+            return c is None or c in obst or occ.get(c,0)>k
+
+        def run(start,d,k0):
+            c=start;cells=[]
+            for k in range(k0,k0+w+hgt+2):
+                c=step(c,d)
+                if fatal(c,k):
+                    return k,cells
+                cells.append(c)
+            return None,cells
+
+        best=(None,None,[])
+        ks,cs=run(body[0],gd,1)
+        if ks is not None:
+            best=(gd,ks,cs)
+        c1=step(body[0],gd)
+        for d in D:
+            if d in (gd,O[gd]):
+                continue
+            k_on,cells=run(body[0],d,1)
+            if k_on is None:
+                continue
+            if c1 is not None and not fatal(c1,1):
+                k_late,_=run(c1,d,2)
+                if k_late is None:
+                    continue
+                k_on=max(k_on,k_late)
+            if best[1] is None or k_on+1<best[1]:
+                best=(d,k_on+1,cells)
+        return best
+
+    def _v1910_t10(self):
+        """v19.10: the round's 10th triple is in (RoundScore196.t10)."""
+        try:
+            rs=self._v196_round()
+            return bool(rs is not None and rs.t10())
+        except Exception:
+            return False
+
+    def _v196_modes(self,its):
+        """(skip kinds, survive) for this plan."""
+        if not (self.COMBO50_V196 or self.T10_SURVIVE_V196):
+            return frozenset(),False
+        try:
+            rs=self._v196_round()
+            skip=frozenset({'extra10'}) if (self.COMBO50_V196 and rs.skip_extra10()) else frozenset()
+            surv=bool(self.T10_SURVIVE_V196 and not self.PLAY_ON_V199 and rs.t10())
+            if self.T10_SURVIVE_V196 and self.PLAY_ON_V199 and self.PLAYON_MAXLEN_V1910 and rs.t10():
+                # v19.10: play on (food too) while the snake is short; at PLAYON_MAXLEN_V1910 the food stops (the
+                # v19.6-v19.9 survive rules: items, lightning included, are still taken) until it is
+                # V1910_MAXLEN_HYST shorter again (a scissors pickup)
+                n=getattr(self,'_v1910_len',0) or 0
+                cap=self.PLAYON_MAXLEN_V1910
+                was=getattr(self,'_v1910_capped',False)
+                capped=n>=cap or (was and n>cap-self.V1910_MAXLEN_HYST)
+                self._v1910_capped=capped
+                if capped:
+                    surv=True
+                    self.flow_v1910_capped=getattr(self,'flow_v1910_capped',0)+1
+            if surv and self.SURVIVE_COMBO_V199 and rs.combo=='open' and not rs.late:
+                surv=False      # v19.9 A3: the x2 combo can still fire: keep eating (cards are drawn by meals)
+                self.flow_v199_combo_open=getattr(self,'flow_v199_combo_open',0)+1
+        except Exception:
+            self.flow_v196_errors=getattr(self,'flow_v196_errors',0)+1
+            return frozenset(),False
+        return skip,surv
+
+    def _v19_walk(self,board,body,grow,gd,hd0,gap,cm,n,edible):
+        """The drawn state moved ``n`` cells: straight on (``hd0`` first), turning at the commitment's cell.
+        Returns (body, heading, gap, grow, forced dir or None, edibles left) or None on a collision."""
+        from . import flow_simple as fs
+        b=body;hd=hd0;prev=gd;left=dict(edible);used=cm is None
+        for _ in range(n):
+            d=hd
+            if not used and b[0]==cm[1]:
+                d=cm[0];used=True
+            r=fs.simulate(board,b,grow,[d],left)
+            if r is None:
+                return None
+            b,grow,eaten=r
+            for _s,c,_k in eaten:
+                left.pop(c,None)
+            gap=fs._gap_after(gap,prev,d)
+            prev=hd=d
+        forced=cm[0] if (not used and b[0]==cm[1]) else None
+        return b,hd,gap,grow,forced,left
+
+    def _v19_note(self,p,fb,fhd,now):
+        """The recorder's planner fields (core17 stats / mode / reason, flow_core_dec.keys = the turn schedule)."""
+        core=self._flow_core()
+        if core is not None:
+            try:
+                core.stats['calls']=core.stats.get('calls',0)+1
+                core.last_mode=p.mode
+                core.last_detail=p.reason
+                core.last_ms=p.ms
+                core.last_candidates=[[self._CORE_NAME[p.direction],[len(p.path),p.turns,0],p.mode+' *']] \
+                    if p.direction else []
+            except Exception:
+                pass
+        try:
+            from .flow_core import CoreDecision
+            keys=[];prev=fhd;cur=fb[0]
+            for c in p.path:
+                d=self._v19_dir(cur,c,self.state.width if self.state else 21,self.state.height if self.state else 14,
+                                bool(getattr(self.state,'wrap',False)))
+                if d is not None and d!=prev:
+                    keys.append((cur,d,False))
+                prev=d or prev;cur=c
+            tgt=p.targets[0] if p.targets else None
+            kind=p.kinds[0] if p.kinds else None
+            self.flow_core_dec=CoreDecision(p.direction,None,list(p.path),keys,p.mode,p.reason,target=tgt,kind=kind,
+                                            ms=p.ms)
+            self._flow_core_dec_t=now
+            self.flow_item_target=(tgt,kind) if tgt is not None and kind!='food' else None
+            tr=getattr(self,'flow_item_tracker',None)
+            if tr is not None:
+                tr.target=tgt if kind!='food' else None
+        except Exception:
+            pass
+
     def _flow_v2_decide(self,state,now,changed,blind=False):
         """Snake v2: plan on every frame from the cell where a key sent now lands, time the send."""
+        self._flow_send_cell=None           # v18.2 (1c): the turn cell of a timed route key sent on this frame
+        self._flow_fatal_cand=self._flow_first_cand=None
+        if not blind and state.snake:
+            # v18.2 (3a, 3b, timing #4a): the drawn head's cell and since when it is there; moves after a freeze
+            if getattr(self,'_flow_dw_head',None)!=state.snake[0]:
+                if getattr(self,'_flow_dw_head',None) is not None and getattr(self,'_flow_pf_moves',0)>0:
+                    self._flow_pf_moves-=1
+                self._flow_dw_head,self._flow_dw_since=state.snake[0],now
         if not changed and self.last_change is not None and now-self.last_change>self.stale_timeout:
             return Decision(None,"Board stopped moving; input stopped",stop=True)
         if changed:
@@ -1882,9 +4782,15 @@ class Controller:
                     pl.append(elapsed)
             self.last_snake,self.last_change=state.snake,now
         t=self.timing
-        if self.FLOW_STILL_HEAD and not blind and not changed and self.last_change is not None and t is not None:
+        if (self.FLOW_STILL_HEAD and not self.FLOW_SIMPLE_V19 and not blind and not changed
+                and self.last_change is not None and t is not None):
             T=max(t.tick_ms or 0.0,(self.period or 0.0)*1000.0,150.0)/1000.0
             if now-self.last_change>self.STILL_HEAD_TICKS*T and not (hasattr(t,'frozen') and t.frozen(now)):
+                if self._flow_still_pending(state,now):
+                    # v18.7 (run1.md section 3): the key in flight was sent before the head stopped, and it turns
+                    # into a free cell here: the server is holding (a stall), the key is not lost; no other key
+                    self.flow_still_pending=getattr(self,'flow_still_pending',0)+1
+                    return Decision(None,'Head still: the key in flight turns here; waiting',changed)
                 if self.FLOW_FATAL_NO_WAIT_V18 and self._flow_straight_fatal(state):
                     # v18.1: an overdue key in flight is sent again (sim seed 147 L4: the l after a resume never
                     # landed and the still-head rule refused to repeat it until the grace hold ran out)
@@ -1904,7 +4810,11 @@ class Controller:
         if blind:
             items=getattr(self,'flow_items_seen',None) or {}
         else:
+            if self.FOOD_TAIL_HOLD_V197:
+                state=self._v197_food_tail(state,now)           # v19.7 N2: food beside the tail read as the tail
             self._flow_last_good=(state,now)
+            self._v193_real=(state,now)                         # v19.3: the last real (drawn, moving) state
+            self._flow_last_pg=(self._flow_progress(),now)      # v18.3 (C6b)
             items=self._flow_items_update(state,now)
             self._flow_vanish_update(state,now)
             self._flow_score_update(state)
@@ -1928,11 +4838,26 @@ class Controller:
                 and not self._flow_straight_fatal(state)):
             self.flow_level_start_holds=getattr(self,'flow_level_start_holds',0)+1
             return Decision(None,'Level start: no key until the head moves',changed)
+        if self.FLOW_SIMPLE_V19:
+            return self._flow_simple_decide(state,now,changed,blind,items)
         if (t.pending and self.FLOW_FATAL_NO_WAIT_V18 and self._flow_straight_fatal(state)
                 and not self._flow_free_turn(state,t.pending_direction)):
             dec=self._flow_fatal_turn(state,changed,'Fatal cell ahead and the key in flight cannot turn here: turn now')
             if dec is not None:
                 return dec
+        if (t.pending and self.FLOW_FATAL_FIRST_V18C and self.FLOW_FATAL_NO_WAIT_V18 and not blind and state.snake
+                and getattr(t,'_chain',None) is None and self._flow_straight_fatal(state)
+                and self._flow_free_turn(state,t.pending_direction) and not self._flow_turn_visible(state)
+                and getattr(t,'_pending_time',None) is not None
+                and now-t._pending_time>=max(0.0,(t.latency_ms or 0.0)/1000.0)):
+            # v18.2 (3b): the key in flight should have reached the server: send it again inside the grace hold, once
+            # per cell (the client drops a duplicate; the timing does not track a key while one is pending)
+            pd=t.pending_direction;fl=getattr(self,'_flow_first_resend',None)
+            if fl!=(pd,state.snake[0]):
+                self._flow_first_cand=(pd,state.snake[0])     # recorded when it is really sent (command_sent)
+                self.flow_fatal_first=getattr(self,'flow_fatal_first',0)+1
+                why='Fatal cell ahead: the key in flight again (it is not on screen yet)'
+                return self._issue(Plan(pd,(state.neighbor(state.snake[0],pd),),why),why,changed)
         if (t.pending and self.FLOW_FATAL_NO_WAIT_V18 and not blind and self._flow_pending_overdue(now)
                 and self._flow_straight_fatal(state)):
             dec=self._flow_fatal_turn(state,changed,'Fatal cell ahead and the key in flight is overdue: turn now',
@@ -1940,6 +4865,11 @@ class Controller:
             if dec is not None:
                 return dec
         if t.pending:
+            if not blind:
+                # v18.4 (PENDING_HOLD_ESCAPE_V18E): the server holds the fatal move of the turn in flight
+                dec=self._flow_pending_escape(state,now,changed,bool(getattr(state,'display_frozen',False)))
+                if dec is not None:
+                    return dec
             if (self.FLOW_CHAIN and t.chain_ready(now) and not self._flow_chain_held(now)
                     and (self.FLOW_CHAIN_SPEED_V18 or not self._flow_speed_active(now))
                     and not (hasattr(t,'unreliable') and t.unreliable(now))):
@@ -1963,10 +4893,26 @@ class Controller:
                                 plan=Plan(pair,(fc.neighbor(fc.snake[0],pair),),'core pair planned with the first key')
                                 ok=True
                                 self.flow_pair_chains=getattr(self,'flow_pair_chains',0)+1
+                        if not ok:
+                            ex=self._flow_exit_key(fc,d1)
+                            if ex is not None:
+                                # v18.3 (item 4): the core's exit move after the target, chained with the turn into it
+                                plan=Plan(ex,(fc.neighbor(fc.snake[0],ex),),'exit turn after the target')
+                                ok=True
+                                self.flow_exit_chains=getattr(self,'flow_exit_chains',0)+1
                         s_turn=ok and plan.direction==state.direction
-                        if ok and self._flow_target_first(now) and self._flow_target_hold(state,fc,d1,items):
+                        if ok and FLOW_CORE_PAIR_LATE_V18H and plan.direction is not None and (
+                                not self._flow_pair_late_ok(fc,d1,plan.direction,state.direction)
+                                or not self._flow_chain_allowed(state,d1,t._planned,plan.direction,fc)):
+                            ok=False                # v18.6: plan the second turn after the first one's acknowledgement
+                            self.flow_core_pair_late_holds=getattr(self,'flow_core_pair_late_holds',0)+1
+                        if ok and self._flow_target_first(now) and self._flow_target_hold(state,fc,d1,items,
+                                                                                         turn=plan.direction,
+                                                                                         chained=True):
                             ok=False
                             self.flow_target_holds=getattr(self,'flow_target_holds',0)+1
+                        if ok and self._flow_chain_lead_low(state,now):
+                            ok=False                # v18.2 (timing #2): plan the turn after the acknowledgement
                         if ok:
                             self.flow_forecast=fc
                             self._flow_chain=(plan.direction,fc.snake[0])
@@ -1980,7 +4926,8 @@ class Controller:
                                                                                           plan.direction,fc):
                         ok=False
                         self.flow_chain_early_vetoes=getattr(self,'flow_chain_early_vetoes',0)+1
-                    if ok and self._flow_target_first(now) and self._flow_target_hold(state,fc,d1,items):
+                    if ok and self._flow_target_first(now) and self._flow_target_hold(state,fc,d1,items,
+                                                                                     turn=plan.direction,chained=True):
                         ok=False
                         self.flow_target_holds=getattr(self,'flow_target_holds',0)+1
                     if (ok and self.FLOW_ROBUST_KEYS and plan.direction is not None
@@ -1988,6 +4935,8 @@ class Controller:
                             and self._flow_straight_ok(fc,d1,self._flow_p0())):
                         ok=False            # wait and plan from the real position
                         self.flow_robust_chain=getattr(self,'flow_robust_chain',0)+1
+                    if ok and self._flow_chain_lead_low(state,now):
+                        ok=False                    # v18.2 (timing #2)
                     if ok:
                         self.flow_forecast=fc
                         self._flow_chain=(plan.direction,fc.snake[0])
@@ -2011,14 +4960,30 @@ class Controller:
             self.flow_chain_flight_holds=getattr(self,'flow_chain_flight_holds',0)+1
             return Decision(None,'Waiting: a chained key is still in flight',changed)
         h=t.prepare(now)
+        self._flow_h=h
         forecast=self._flow_forecast(t.forecast,state,items)
+        stale=self._flow_phase_stale(state,now) if not blind else None
+        if stale and forecast is not None and not self._flow_straight_fatal(forecast):
+            # v18.2 (3a, timing #4a): the phase is stale: plan one cell past the phase-unknown horizon, send at once
+            T=(t.tick_ms or 190.0)/1000.0
+            hs=min(t.max_horizon,int((max(0.0,t.latency_ms/1000.0)+0.75*T)/T)+1)
+            if hs!=h:
+                t.last_horizon=hs
+                f2=self._flow_forecast(t.forecast,state,items)
+                if f2 is not None:
+                    forecast=f2
+                else:
+                    t.last_horizon=h
+                    stale=None
+        else:
+            stale=None
         if forecast is None and h>0 and self.FLOW_WALL_MARGIN:
             # The next cell is fatal straight ahead: a late key is still the only chance; plan the turn
             # where a key sent now most likely lands rather than sending nothing.
             t.last_horizon=h-1
             forecast=self._flow_forecast(t.forecast,state,items)
         if forecast is None:
-            return self._flow_no_forecast(state,changed)
+            return self._flow_no_forecast(state,changed,blind=blind)
         if blind and self.FLOW_BLIND_UNION:
             forecast=self._flow_conservative(state,forecast)
         self.flow_forecast=forecast
@@ -2028,6 +4993,17 @@ class Controller:
                 dec=self._flow_fatal_turn(state,changed,'Fatal cell ahead and no safe plan: turn now')
                 if dec is not None:
                     return dec
+            if self.FLOW_NO_PLAN_WALK_V18C and not blind:
+                # v18.2: the forecast state (h cells ahead; 2 at the lightning's 104 ms tick) has no legal move, but a
+                # turn free at every cell before the dead end still saves the snake: stopping here sent no key at all
+                dec=self._flow_walk_turn(state,changed)
+                if dec is not None:
+                    self.flow_no_plan_walks=getattr(self,'flow_no_plan_walks',0)+1
+                    return dec
+            if self.FLOW_NO_SUSPEND_V18D and not blind:
+                # v18.3 (C1): no suspend on a moving board (the forecast may be wrong; the next frame plans again)
+                self.flow_no_suspend=getattr(self,'flow_no_suspend',0)+1
+                return Decision(plan,(plan.reason or 'no plan')+'; no key (no suspend)',changed)
             return Decision(plan,plan.reason,changed,True)
         heading=forecast.direction
         if plan.direction==heading or plan.direction==state.direction:
@@ -2046,6 +5022,16 @@ class Controller:
             why=self._flow_defer(forecast,heading,plan.direction,now)
             if why:
                 return Decision(None,'Straight · '+why,changed)
+        if stale:
+            self.flow_stale_sends=getattr(self,'flow_stale_sends',0)+1      # v18.2: no hold on a stale phase
+            reason_pre=f'Phase stale ({stale}): one cell further, sent now · '
+            self._flow_planned=forecast.snake[0]
+            self._flow_send_cell=forecast.snake[0]
+            cd=self.flow_core_dec if self._flow_core() is not None else None
+            self._flow_pair_plan=((plan.direction,self._CORE_DIR[cd.chain],forecast.snake[0])
+                                  if self.FLOW_CORE_PAIR_V18A and cd is not None and cd.chain else None)
+            self._flow_exit_plan=self._flow_exit_capture(forecast,plan.direction)     # v18.3 (item 4)
+            return self._issue(plan,reason_pre+plan.reason,changed)
         if self.FLOW_TIMING_SUSPECT and self.SUSPECT_NO_HOLD and not wall and self._flow_timing_suspect(now):
             self.flow_suspect_sends=getattr(self,'flow_suspect_sends',0)+1      # no hold: the slack is not trusted
         elif t.should_wait(now,wall_ahead=wall,early_fatal=early) if early else t.should_wait(now,wall_ahead=wall):
@@ -2054,10 +5040,16 @@ class Controller:
             return Decision(None,f'Turn timed for {forecast.snake[0]} '+(f'(slack {sl:.0f} ms)' if sl is not None
                                                                          else '(waiting for the tick phase)'),changed)
         self._flow_planned=forecast.snake[0]
+        self._flow_send_cell=forecast.snake[0]
         cd=self.flow_core_dec if self._flow_core() is not None else None
         self._flow_pair_plan=((plan.direction,self._CORE_DIR[cd.chain],forecast.snake[0])
                               if self.FLOW_CORE_PAIR_V18A and cd is not None and cd.chain else None)
-        return self._issue(plan,plan.reason,changed)
+        self._flow_exit_plan=self._flow_exit_capture(forecast,plan.direction)         # v18.3 (item 4)
+        dec=self._issue(plan,plan.reason,changed)
+        pd=getattr(t,'post_deadline',None)
+        if pd is not None:
+            dec.post_at=pd(now)         # v18.7 PRECISE_POST: the app posts the timed key at its exact lead target
+        return dec
     # v16: live v14 121115 at 224.80 s: the head (12,13) moving up, a triple straight ahead at (12,12). The forecast
     # head was ON the triple, the planner already planned the next target and sent "left"; the key landed one cell
     # early, the snake turned before the triple and came back for it into a trap. The turn after a target (food or
@@ -2136,7 +5128,7 @@ class Controller:
     def _flow_key_gate(self,state,forecast,heading,plan,items):
         """v16 checks on a turn key about to be timed: (reason to go straight instead, or '', the plan to send)."""
         if self._flow_target_first(getattr(self,'_now',None) or 0.0) and self._flow_target_hold(state,forecast,heading,
-                                                                                             items):
+                                                                                             items,turn=plan.direction):
             self.flow_target_holds=getattr(self,'flow_target_holds',0)+1
             return 'the target ahead is not eaten yet; the next turn waits',plan
         if self._flow_core() is not None:
@@ -2153,6 +5145,9 @@ class Controller:
                 tgt=tuple(plan.path[-1]) if plan.path else None
                 held=self._core_early_held.setdefault(tgt,set())
                 head=forecast.snake[0]
+                if self.FLOW_EARLY_POCKET_V18I and self._flow_hold_pocket(forecast,heading):
+                    self.flow_core_early_pocket=getattr(self,'flow_core_early_pocket',0)+1
+                    return '',plan
                 if (held and head not in held) or getattr(self,'flow_stalemate',0):
                     self.flow_core_early_released=getattr(self,'flow_core_early_released',0)+1
                     return '',plan
@@ -2219,7 +5214,7 @@ class Controller:
             return True
         return self._flow_seeded() or self._flow_timing_suspect(now)
 
-    def _flow_target_hold(self,state,forecast,heading,items):
+    def _flow_target_hold(self,state,forecast,heading,items,turn=None,chained=False):
         if not forecast.snake or not state.snake:
             return False
         head=forecast.snake[0]
@@ -2228,7 +5223,60 @@ class Controller:
         targets=set(state.food)|{c for c,k in (items or {}).items() if c not in state.obstacles and k!='unknown'}
         if head not in targets:
             return False
-        return self._flow_straight_ok(forecast,heading,self._flow_p0())
+        if not self._flow_straight_ok(forecast,heading,self._flow_p0()):
+            return False
+        if (self.FLOW_EXIT_TURN_V18D and turn is not None
+                and self._flow_exit_exempt(state,forecast,heading,turn,items,chained)):
+            self.flow_exit_exempt=getattr(self,'flow_exit_exempt',0)+1
+            return False
+        return True
+
+    def _flow_exit_exempt(self,state,forecast,heading,turn,items,chained):
+        """v18.3 (item 4): the turn out of the target at the forecast head needs no target-first hold: not a triple, and
+        a chained key (it cannot act before the target cell) or an early landing that is safe (the core's
+        exit_move.early_safe for this turn at this cell, else the controller's early check)."""
+        head=forecast.snake[0]
+        kind=(items or {}).get(head) or ('food' if head in state.food else None)
+        if kind=='triple' or turn in (heading,heading.opposite):
+            return False
+        if chained:
+            return True
+        em=getattr(getattr(self,'flow_core_dec',None),'exit_move',None)
+        try:
+            if isinstance(em,dict) and tuple(em.get('cell') or ())==tuple(head) and \
+                    self._CORE_DIR.get(em.get('dir'))==turn:
+                return bool(em.get('early_safe'))
+        except Exception:
+            pass
+        return not self._flow_core_early_unsafe(state,forecast,heading,turn)
+
+    def _flow_exit_capture(self,forecast,d):
+        """v18.3 (item 4): the core's exit move when the key ``d`` sent now at the forecast head is the turn into the
+        target: (d, exit direction, target cell), else None."""
+        if not self.FLOW_EXIT_TURN_V18D or forecast is None or not forecast.snake or d is None:
+            return None
+        em=getattr(getattr(self,'flow_core_dec',None),'exit_move',None)
+        try:
+            if not isinstance(em,dict) or not em.get('chained') or not em.get('late_safe',True):
+                return None
+            cell=tuple(em.get('cell') or ());ed=self._CORE_DIR.get(em.get('dir'))
+            if ed is None or ed in (d,d.opposite) or forecast.neighbor(forecast.snake[0],d)!=cell:
+                return None
+            return (d,ed,cell)
+        except Exception:
+            return None
+
+    def _flow_exit_key(self,fc,d1):
+        """v18.3 (item 4): the captured exit direction as the chained key from the chain forecast ``fc``, or None."""
+        ep=getattr(self,'_flow_exit_pend',None)
+        if not self.FLOW_EXIT_TURN_V18D or ep is None or fc is None or not fc.snake or ep[0] is not d1:
+            return None
+        if fc.snake[0]!=ep[2] or fc.direction is not d1:
+            return None
+        c=fc.neighbor(fc.snake[0],ep[1])
+        if c is None or c in fc.obstacles or c in fc.snake[:-1]:
+            return None
+        return ep[1]
 
     # v16: a key acts one cell early, on time or one cell late (6-9 % of the turns land off, 19 % under the
     # lightning). Every turn key must leave the tail reachable, with the planner's own test (the time-aware BFS
@@ -2378,6 +5426,21 @@ class Controller:
     # v17: closed-loop replay of live 112034 (311-341 s, a fresh controller with no tick phase): the core's first key
     # landed on the current cell, into the body. See _flow_key_gate.
     FLOW_CORE_EARLY_GUARD=True
+    # v18.7 (run1.md section 3, the 143.5 s death): the early guard does not hold a turn when going straight one more
+    # cell puts the head where straight is fatal (a wall, bar or body cell right after it): the held turn can then
+    # only be taken as a two-turn corner pocket, which one stall kills
+    FLOW_EARLY_POCKET_V18I=True
+
+    @staticmethod
+    def _flow_hold_pocket(fc,heading):
+        if not fc.snake or heading is None:
+            return False
+        body=set(fc.snake[:-1])
+        c1=fc.neighbor(fc.snake[0],heading)
+        if c1 is None or c1 in fc.obstacles or c1 in body:
+            return False            # straight is not an option anyway (the guard needs it safe)
+        c2=fc.neighbor(c1,heading)
+        return c2 is None or c2 in fc.obstacles or c2 in body
     _core_early_held={}             # replaced per controller in __init__: target -> landing cells held
     FLOW_CORE_PARAMS=None
     FLOW_CORE_FACTORY=None
@@ -2416,10 +5479,23 @@ class Controller:
         hint=getattr(self,'flow_hud_hint',None)
         level=hint.get('level') if isinstance(hint,dict) else None
         tick=((getattr(t,'tick_ms',None) if t is not None else None) or 190.0)/1000.0
+        kw={}
+        if getattr(core,'combo_inputs',False):
+            # v18.2 (flow_core.COMBO_ROUND_V18C): the round's combo state reads the HUD score alone (None while the
+            # HUD is blank, e.g. at a level change: _flow_score() is then this controller's own estimate) and the
+            # item tracker's pickups
+            kw=dict(hud_score=hint.get('score') if isinstance(hint,dict) else None,
+                    taken=tuple(getattr(tr,'taken',None) or ())[-8:] if tr is not None else ())
+        if getattr(core,'timing_inputs',False):
+            # v18.3 B (flow_core.SPEED_GATE_V18D, MEAL_GUARD_V18D): learned latency, per-cell jitter and un-boosted
+            # tick for the lightning gate; the HUD level clock for the level-end meal guard
+            kw['timing']=core.timing_dict(t)
+            kw['time_left']=hint.get('time_left') if isinstance(hint,dict) else None
         dec=core.decide(state.width,state.height,list(state.snake),self._CORE_HD[state.direction],
                         obstacles=state.obstacles,food=state.food,items=its,pending=pend,score=self._flow_score(),
-                        level=level,tick_s=tick,now=now,stall=stall)
+                        level=level,tick_s=tick,now=now,stall=stall,**kw)
         self.flow_core_dec=dec
+        self._flow_core_dec_t=now
         core.last_candidates=([[self._CORE_NAME[dec.direction],[len(dec.path),dec.level,dec.stage],dec.mode+' *']]
                               if dec.direction else [])
         tgt=dec.target if dec.kind not in (None,'food') else None
@@ -2537,12 +5613,46 @@ class Controller:
         return True
 
     @staticmethod
+    def _flow_pair_late_ok(fc,d1,d2,h0=None):
+        """v18.6 (FLOW_CORE_PAIR_LATE_V18H): the pair shifted as a block, i.e. the first turn ``d1`` one cell late (one
+        more cell along the heading ``h0`` before it) and then the chained ``d2``, does not end in a wall, an obstacle
+        or the body. ``fc`` is the chain forecast: its head is one cell after the planned turn cell ``fc.snake[1]``.
+        A late first landing that cannot happen (the cell along ``h0`` is fatal: the server holds the move) or that is
+        fatal by itself (a matter for the first key's own checks) passes."""
+        if not fc.snake or len(fc.snake)<2 or d1 is None or d2 is None or d2 in (d1,d1.opposite):
+            return True
+        T=fc.snake[1]
+        if h0 is None and len(fc.snake)>=3:
+            for d in (Direction.UP,Direction.DOWN,Direction.LEFT,Direction.RIGHT):
+                if fc.neighbor(fc.snake[2],d)==T:
+                    h0=d
+                    break
+        if h0 is None or h0 in (d1,d1.opposite):
+            return True
+        bt=fc.snake[1:]             # the snake with its head on the turn cell (its last cell approximated away)
+        late=fc.neighbor(T,h0)
+        if late is None or late in fc.obstacles or late in bt[:-1]:
+            return True
+        c1=fc.neighbor(late,d1)
+        if c1 is None or c1 in fc.obstacles or c1 in bt[:-2]:
+            return True
+        c2=fc.neighbor(c1,d2)
+        body=(c1,late)+tuple(bt[:-2])
+        return c2 is not None and c2 not in fc.obstacles and c2 not in body[:-1]
+
+    @staticmethod
     def _flow_chain_late_safe(fc,d1,d2):
-        """The chained ``d2`` acting one cell late (one more cell along ``d1``) is not fatal, or going on is."""
+        """The chained ``d2`` acting one cell late (one more cell along ``d1``) is not fatal, or going on is.
+
+        v18.6 (FLOW_CORE_PAIR_LATE_V18H): when going on is fatal (a wall, obstacle or the body beyond the turn), the
+        server holds that move until the chained key arrives, so the chained key itself cannot land late; what can
+        still kill is the first key landing late with the pair shifted as a block (:meth:`_flow_pair_late_ok`)."""
         if not fc.snake or d2 is None or d2==d1:
             return True
         ahead=fc.neighbor(fc.snake[0],d1)
         if ahead is None or ahead in fc.obstacles or ahead in fc.snake[:-1]:
+            if FLOW_CORE_PAIR_LATE_V18H:
+                return Controller._flow_pair_late_ok(fc,d1,d2)
             return True             # going on is fatal anyway: the chained key is the only chance
         nxt=fc.neighbor(ahead,d2)
         return nxt is not None and nxt not in fc.obstacles and nxt not in fc.snake[:-2]
@@ -2590,6 +5700,11 @@ class Controller:
     # the shrink item, raised to any longer body seen) and plan with the missing segments as hidden tail.
     FLOW_LENGTH_EST=True
     FLOW_LENGTH_DECAY_S=3.0
+    # LEN_CONFIRM_V196: a one-frame tail-draw lag (or food beside the
+    # tail read as the tail) shows the body one cell longer; the estimate took it at once and held it for 3 s, so the
+    # planner saw a phantom cell and chose a pocket. A +1 without a meal is accepted only when the previous frame
+    # showed it too (2 consecutive frames). Real growth is then taken one frame later.
+    LEN_CONFIRM_V196=True
     FLOW_SCISSORS_LEN=True      # v13: after scissors the estimate is ceil(L/2) and is not dropped for 2 s     # a deficit that lasts this long is believed (the estimate drops to what is seen)
 
     def _flow_length_update(self,state,now):
@@ -2621,7 +5736,12 @@ class Controller:
             # v13: the game keeps ceil(L/2) (the head plus half); live 072203: 22 -> true 11, tracked 4
             est=max(1,(est+1)//2 if self.FLOW_SCISSORS_LEN else est//2)
             self._flow_len_scissors_t=now
-        if n>=est:
+        prev_n,self._v196_len_prev_n=getattr(self,'_v196_len_prev_n',None),n
+        if (self.LEN_CONFIRM_V196 and n==est+1 and not ate and est>1
+                and (prev_n is None or prev_n<n)):
+            # v19.6: an unconfirmed +1 (seen on this frame only): keep the estimate until the next frame shows it
+            self._v196_len_unconf=getattr(self,'_v196_len_unconf',0)+1
+        elif n>=est:
             est=n
             self._flow_len_short_since=None
         else:
@@ -2699,6 +5819,25 @@ class Controller:
                     near.add(c);frontier.append(c)
         return len(near)
 
+    # v18.3 integration: never the lightning in L5 (user rule, firm), and from flow_core.SPEED_NEVER_LEVEL_V18D (4) while
+    # the core's gate is on, also on a tick where the legacy planner decides (the core raised)
+    FLOW_SPEED_NEVER_L5_V18D=True
+
+    def _flow_speed_banned(self):
+        if not self.FLOW_SPEED_NEVER_L5_V18D:
+            return False
+        hint=getattr(self,'flow_hud_hint',None)
+        lv=hint.get('level') if isinstance(hint,dict) else None
+        if lv is None:
+            lv=getattr(self.timing,'level',None) if self.timing is not None else None
+        if not isinstance(lv,int) or isinstance(lv,bool):
+            return False
+        from . import flow_core as _fc
+        never=5
+        if getattr(_fc,'SPEED_GATE_V18D',False):
+            never=min(never,int(getattr(_fc,'SPEED_NEVER_LEVEL_V18D',5) or 5))
+        return lv>=never
+
     def _choose_flow_item(self,fp,state,items):
         """Detour to a bonus item when its points per move beat the food and the path is tail-safe."""
         from dataclasses import replace as _replace
@@ -2722,6 +5861,8 @@ class Controller:
         if tgt is None:
             return None
         cell,kind,value,moves=tgt
+        if kind=='speed' and self._flow_speed_banned():
+            return None             # v18.3: the core's lightning rule also holds on a legacy-planner tick
         item_plan=getattr(fp,'choose_item',None)
         from . import flow_items as _fi1
         tiers=_fi1.ITEMS_V14 and _fi1.ITEM_TIERS
@@ -2754,6 +5895,10 @@ class Controller:
         est=getattr(self,'flow_score_est',0) or 0
         if prev and state.snake and state.snake[0] in prev:
             est+=1
+        if prev and state.food and frozenset(state.food)!=prev:
+            # v19.6 POSTMEAL_MARGIN_V196: the food moved = a meal (the server respawns it at the pickup tick, while the
+            # drawn head reaches the old cell up to ~1.3 ticks later: 134239, 179.994 against 180.094)
+            self._v196_meal_t=getattr(self,'_now',None)
         for kind in getattr(self,'_flow_picked',()) or ():
             est=est*3 if kind=='triple' else est+{'extra10':10,'extra50':50}.get(kind,1)
         self._flow_picked=()
@@ -3371,8 +6516,8 @@ class Controller:
     # 0.63 -> 0.22 (all speed bends 0.41 -> 0.32; est. mean dwell 1.76 -> 1.56 ticks). Speed effect only (belief
     # factor > 1 AND tick <= CHAIN_MAX_TICK_MS): the unbuffered 'once' fixtures and normal speed are unchanged.
     BEND_CHAIN=True             # kill switch
-    CHAIN_REQUIRE_ACK=True      # kill switch: no chain key before K1 can have acted (unless K1 visibly acted)
-    STUCK_WATCHDOG=True         # kill switch: parked + unacknowledged key -> resend, then next-best legal direction
+    CHAIN_REQUIRE_ACK=True      # v19.5m3: on (v16.12; m2 live: 1/1 speed chain stalled). kill switch: no chain key before K1 can have acted (unless K1 visibly acted)
+    STUCK_WATCHDOG=True         # v19.5m3: on (v16.12; m2 live: 3 frozen stops in 2.1 min). kill switch: parked + unacknowledged key -> resend, then next-best legal direction
     CHAIN_MAX_TICK_MS=110.0
     CHAIN_MIN_GAP_S=0.07
     CHAIN_MAX_CELLS=3

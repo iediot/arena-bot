@@ -23,8 +23,9 @@ from PySide6.QtWidgets import (QBoxLayout, QCheckBox, QHBoxLayout, QLabel, QPush
                                QScrollArea, QSizePolicy, QSplitter, QWidget)
 
 from .app import ROOT, MainWindow
-from .appinfo import (APP_NAME, APP_VERSION, GAME_LABELS, MAZE_PLANNER_TAG, SNAKE_PLANNER_TAG, remember_auto,
-                      remember_game, remembered_auto, remembered_game, version_line)
+from .appinfo import (APP_NAME, APP_VERSION, GAME_LABELS, MAZE_PLANNER_TAG, SNAKE_PLANNER_TAG, SOURCE_LABELS,
+                      remember_auto, remember_game, remember_source, remembered_auto, remembered_game,
+                      remembered_source, remembered_transport, script_supported, version_line)
 from .instance_lock import InstanceLock
 from .profile import Profile
 
@@ -46,6 +47,7 @@ class SimpleWindow(MainWindow):
     _stop_reason = None      # last say() text: shown as "Stopped: <reason>" once input is off
     _pause = None            # worker "Paused · <reason>" status while running
     auto_mode = False        # v15: Auto (play whichever game is open); main() restores the remembered choice
+    source = 'vision'        # direct-v1: Vision (screenshots) | Script (the game's WebSocket); main() restores it
     AUTO_SWITCH_LIMIT = (4, 60.0)    # at most 4 automatic game switches per 60 s, then stop
     _switching = False
     _switch_times = ()
@@ -194,9 +196,36 @@ class SimpleWindow(MainWindow):
             seg_box.addWidget(b)
             self.game_buttons[game] = b
             b.clicked.connect(lambda _checked=False, g=game: self.choose_game(g))
+        # direct-v1: Vision | Script toggle (how the state is read; disabled while running)
+        src_seg = QFrame()
+        src_seg.setObjectName('sourceToggle')
+        src_seg.setStyleSheet('QFrame#sourceToggle{background:#23282e;border:1px solid #2f353c;border-radius:10px;}')
+        src_box = QHBoxLayout(src_seg)
+        src_box.setContentsMargins(3, 3, 3, 3)
+        src_box.setSpacing(2)
+        self.source_group = QButtonGroup(self)
+        self.source_group.setExclusive(True)
+        self.source_buttons = {}
+        for src, label in SOURCE_LABELS.items():
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setAccessibleName(f'Source: {label}')
+            b.setToolTip('Vision: reads the screen. Script: reads the game\'s own messages (Snake; setup in '
+                         'arena_bot/direct/README.md)')
+            b.setStyleSheet(self.TOGGLE_STYLE.format())
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.source_group.addButton(b)
+            src_box.addWidget(b)
+            self.source_buttons[src] = b
+            b.clicked.connect(lambda _checked=False, s_=src: self.choose_source(s_))
         top = QHBoxLayout()
         top.addStretch(1)
         top.addWidget(seg)
+        top.addSpacing(8)
+        top.addWidget(src_seg)
+        if not script_supported():
+            src_seg.setVisible(False)       # Script mode is macOS only; Vision is the only source here
         top.addStretch(1)
         outer.addLayout(top)
         outer.addStretch(1)
@@ -240,8 +269,8 @@ class SimpleWindow(MainWindow):
         self.resize(*self.DEFAULT_SIZE)
         self._sync_toggle()
 
-    MINIMUM = (320, 190)
-    DEFAULT_SIZE = (420, 220)
+    MINIMUM = (400, 190)            # direct-v1: room for the Vision | Script toggle
+    DEFAULT_SIZE = (480, 220)
 
     def _sync_toggle(self):
         buttons = getattr(self, 'game_buttons', None)
@@ -253,6 +282,23 @@ class SimpleWindow(MainWindow):
             b.setChecked(game == kind)
             b.setEnabled(not self.running)
             b.blockSignals(False)
+        for src, b in getattr(self, 'source_buttons', {}).items():
+            b.blockSignals(True)
+            b.setChecked(src == self.source)
+            b.setEnabled(not self.running)
+            b.blockSignals(False)
+
+    def choose_source(self, source):
+        """direct-v1: Vision | Script while Stopped; remembered. Script mode plays Snake (Maze stays on vision)."""
+        if source == 'script' and not script_supported():
+            source = 'vision'
+        if self.running or source not in SOURCE_LABELS:
+            self._sync_toggle()
+            return
+        self.source = source
+        remember_source(source)
+        self._sync_toggle()
+        self.refresh_title()
 
     def choose_game(self, game, force=False):
         """Toggle Auto | Maze | Snake while Stopped. Maze/Snake load that game's preset (profile + planner); Auto
@@ -277,7 +323,8 @@ class SimpleWindow(MainWindow):
 
     def worker_options(self):
         return {'auto': self.auto_mode and self.mode.currentIndex() != LOCAL,
-                'countdown_s': 0 if self._switching else None}
+                'countdown_s': 0 if self._switching else None,
+                'source': self.source, 'transport': remembered_transport()}
 
     def worker_finished(self):
         worker = self.worker
@@ -395,9 +442,10 @@ class SimpleWindow(MainWindow):
 
     # ------------------------------------------------------------ title cue
     def title_base(self):
+        src = ' · Script' if self.source == 'script' and self.kind() == 'flow' else ''
         if self.auto_mode:
-            return f"{APP_NAME} — Auto ({GAME_LABELS[self.kind()]})"
-        return f"{APP_NAME} — {GAME_LABELS[self.kind()]}"
+            return f"{APP_NAME} — Auto ({GAME_LABELS[self.kind()]}){src}"
+        return f"{APP_NAME} — {GAME_LABELS[self.kind()]}{src}"
 
     def refresh_title(self):
         """Window title = 'Arena Bot — <Maze|Snake> — <state>', mirrored in the status line."""
@@ -525,6 +573,7 @@ def main():
     parser = argparse.ArgumentParser(description='Visual Snake and Pac-Man automation')
     parser.add_argument('--profile', help='Open a saved calibration without starting input')
     parser.add_argument('--game', choices=sorted(GAME_LABELS), help='Open this game (default: the last one used)')
+    parser.add_argument('--source', choices=sorted(SOURCE_LABELS), help='Vision or Script (default: the last one used)')
     args, remaining = parser.parse_known_args()
     app = QApplication([sys.argv[0], *remaining])
     app.setApplicationName(APP_NAME)
@@ -539,6 +588,7 @@ def main():
     else:
         window.load_game(remembered_game(), force=True)
         window.choose_game('auto' if remembered_auto() else remembered_game())
+    window.choose_source(args.source or remembered_source())
     app.aboutToQuit.connect(window.shutdown)
     window.show()
     return app.exec()

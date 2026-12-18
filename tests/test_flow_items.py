@@ -174,6 +174,11 @@ class SimTests(unittest.TestCase):
         old_lf = Controller.FLOW_LEAD_FIXED_V18B
         Controller.FLOW_LEAD_FIXED_V18B = False
         self.addCleanup(setattr, Controller, "FLOW_LEAD_FIXED_V18B", old_lf)
+        # v19.1: no server grace hold in this early model, so a back-to-back turn where straight on is fatal (live: the
+        # hold takes the key sent on the acknowledgement frame) cannot be executed here: the v19 move rules are kept
+        from arena_bot import flow_simple as _fs
+        self.addCleanup(setattr, _fs, "FORCED_TURN_V191", _fs.FORCED_TURN_V191)
+        _fs.FORCED_TURN_V191 = False
 
         def mk(v3):
             def f(tracker):
@@ -191,12 +196,20 @@ class SimTests(unittest.TestCase):
         saved = {n: getattr(_FP, n) for n in names}
         for n in names:
             setattr(_FP, n, False)
+        # v19.6: this early model scores every extra10 and has no combo: the x50 combo skip is pinned off here
+        from arena_bot.controller import Controller as _C
+        combo196 = _C.COMBO50_V196
+        _C.COMBO50_V196 = False
+        # v19.10: nor is the T1 restart gate (it ends low-projection rounds on purpose)
+        self.addCleanup(setattr, _C, "RESTART_GATE_V1910", _C.RESTART_GATE_V1910)
+        _C.RESTART_GATE_V1910 = False
         try:
             v2 = [run_round(mk(False), FlowGameModel(seed=s, item_rate=0.6), seconds=30) for s in range(3)]
             v3 = [run_round(mk(True), FlowGameModel(seed=s, item_rate=0.6), seconds=30) for s in range(3)]
         finally:
             for n, v in saved.items():
                 setattr(_FP, n, v)
+            _C.COMBO50_V196 = combo196
         self.assertGreater(sum(r["score"] for r in v3), 1.5 * sum(r["score"] for r in v2))
         self.assertFalse(any(k == "freeze" for r in v3 for k in r["items_taken"]))     # v13 takes lightning
 
@@ -212,12 +225,22 @@ def setUpModule():
     for _n in _V14_ITEM_SWITCHES:
         _v14_saved[_n] = getattr(_fi, _n)
         setattr(_fi, _n, False)
+    # v18.6: the early-model item comparison runs on the v18.5 route rules (flow_core SHORT_ROUTE_V18H /
+    # SHORT_ORDER_V18H off); the v18.6 routes are checked in test_flow_v18h and the scored sim
+    from arena_bot import flow_core as _fc
+    for _n in ("SHORT_ROUTE_V18H", "SHORT_ORDER_V18H"):
+        _v14_saved["fc." + _n] = getattr(_fc, _n)
+        setattr(_fc, _n, False)
 
 
 def tearDownModule():
     from arena_bot import flow_items as _fi
+    from arena_bot import flow_core as _fc
     for _n, _v in _v14_saved.items():
-        setattr(_fi, _n, _v)
+        if _n.startswith("fc."):
+            setattr(_fc, _n[3:], _v)
+        else:
+            setattr(_fi, _n, _v)
 
 
 if __name__ == "__main__":

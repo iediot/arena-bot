@@ -3,6 +3,9 @@ the level-start guard, the item policy (helmet, scissors and lightning taken wit
 mode, scissors length, no keys at the end of a level, and the (off by default) straight-run tie-break.
 Each test fails with its change switched off."""
 import unittest
+import os as _os, sys as _sys  # noqa: E401
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from v18_pin import v18_strategy  # noqa: E402  (v19)
 from types import SimpleNamespace as NS
 
 from arena_bot import flow_items as FI
@@ -216,6 +219,9 @@ class ItemPolicyTests(Base):
         self.assertEqual(p.obstacles, frozenset({(6, 5), (7, 5)}))
 
     def test_lightning_only_at_slow_levels(self):
+        old_follow = FI.SPEED_FOLLOW_CORE_V18C      # v18.2 integration: the v18.1 tick rule (the core's flag: test_flow_v18c_int)
+        FI.SPEED_FOLLOW_CORE_V18C = False
+        self.addCleanup(setattr, FI, "SPEED_FOLLOW_CORE_V18C", old_follow)
         body = [(5, 5), (4, 5), (3, 5)]
         s = gs(body, [(15, 5)], [(8, 8)], D.RIGHT)
         dist = lambda c: abs(c[0] - 5) + abs(c[1] - 5)      # noqa: E731
@@ -505,6 +511,7 @@ class TimingSuspectTests(Base):
         self.assertFalse(c._flow_timing_suspect(10.0))
 
 
+@v18_strategy      # v19: tests a v18.7 layer bypassed by Controller.FLOW_SIMPLE_V19
 class StillHeadTests(Base):
     def test_no_key_once_the_head_stops(self):
         c = ctrl()

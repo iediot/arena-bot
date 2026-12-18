@@ -131,14 +131,53 @@ SCORE_FLOOR_FRAC = 0.001
 # triple that vanishes next to the head stays a planning item for FLICKER_S; the 154909 x3 miss).
 SCORE_POLICY_V18F = True
 TRIPLE_TAKEN_V18F = True
+# v18.2 (user 2026-12-11): the helmet is a tier-2 target again (mirrors flow_core.HELMET_TARGET_V18C; the v18 border
+# blackout was a perception bug fixed in v18.1).
+HELMET_TARGET_V18C = True
+# v18.7: every kind, not only the triple, that vanishes while
+# the drawn head is not on it yet (the drawn head lags the server by ~1.25 ticks, more after a display freeze) is held
+# for FLICKER_S and marked taken when the head enters its cell then; it is logged expired only after that. A speed
+# eaten that way fires the controller's expect_speed (live 164116 at 76.45: logged expired, tick 171 against ~126).
+# An item that vanishes within LATE_TAKEN_EXPIRY_S of its lifetime is a natural expiry and is not held.
+LATE_TAKEN_V18I = True
+LATE_TAKEN_EXPIRY_S = 0.5
+# v18.3 integration: at the 30 ms Snake loop (pacing.FAST_FLOW_LOOP_V18D) a one-frame item misread is about twice as
+# likely to land beside the head. An item that vanishes while the head is only next to it (not yet in its cell) is a
+# pickup once the head enters the cell, or once it stayed missing PICK_CONFIRM_FRAMES frames and PICK_CONFIRM_S;
+# seen again before that it was a misread (its first sighting is kept). A false pickup started a helmet wall wrap or a
+# lightning tick in the timing. An item under the snake's front cells is still taken at once (it was eaten); the
+# pickup keeps the time of the first missing frame (effects, ``taken``).
+PICK_CONFIRM_V18D = True
+PICK_CONFIRM_FRAMES = 2
+PICK_CONFIRM_S = 0.05
+# v18.2 integration: the lightning follows the core's policy (flow_core.SPEED_ANY_LEVEL_V18C, read at call time). With
+# it on, speed_target / harmless_kinds no longer make the lightning an obstacle below SPEED_MIN_TICK_MS (L3+, or
+# while boosted): the controller's plan state, forecast and fatal-cell view then see the cell as free, as the core
+# does when it routes into it (v18.2b: the "turn now" key fired one cell early into a bar). Off: the v18.1 tick rule.
+SPEED_FOLLOW_CORE_V18C = True
 SPEED_V15 = True              # measured lightning: x1.43 for 5.5 s (v14: x1.5 for 5.0 s)
 SPEED_FACTOR_V15 = 1.43
 SPEED_EFFECT_V15_S = 5.5
+# v19.1: the drawn tick returns to the level's tick a median 4.96 s
+# after the pickup is confirmed (196 live lightnings, Dec 2026 recordings; IQR about 4.8-5.2 s), not 5.5 s. With the
+# revert at 5.5 s every key in the last ~0.5 s was timed with the boosted tick and landed a cell early: 6 of the 8 early
+# landings of the first two v19 rounds, and the L4 death at 322.2 s (turn at (14,7) into the bar (14,6), 4.89 s after
+# the pickup). A key acts about 0.16 s after it is sent, so the revert is one lead before the median end: a key sent
+# from then on is timed for the level's tick (early landings: sent 4.89-5.37 s after; hits up to 4.75 s).
+SPEED_END_V191 = True
+SPEED_EFFECT_V191_S = 4.75
+# v19.6: 4.75 s reverts too early: turns 4.75-5.2 s after the pickup landed
+# late 24 % (6/25), 5.2-6.2 s 11.8 %, none early (0/76). The fixed fallback is 5.05 s; the timing ends the boost sooner
+# when a drawn cell interval shows the slow tick (flow_timing.SPEED_DETECT_V196). Applies with SPEED_END_V191 on.
+SPEED_END_V196 = True
+SPEED_EFFECT_V196_S = 5.05
 
 
 def speed_effect():
     """(tick factor, seconds) the controller applies when the lightning is picked up."""
     if SPEED_V15:
+        if SPEED_END_V191:
+            return SPEED_FACTOR_V15, (SPEED_EFFECT_V196_S if SPEED_END_V196 else SPEED_EFFECT_V191_S)
         return SPEED_FACTOR_V15, SPEED_EFFECT_V15_S
     return SPEED_FACTOR, EFFECT_S["speed"]
 
@@ -156,6 +195,8 @@ def tier_of(kind: str, length: int, score=None):
     if not TIERS_V15:
         return TIERS.get(kind)
     if SCORE_POLICY_V18F:
+        if kind == "shield" and HELMET_TARGET_V18C:
+            return TIERS["shield"]      # v18.2: tier 2 again
         return TIERS15.get(kind)        # v18.1: the helmet is neutral (not in TIERS15), as in v15-v17
     if kind == "shrink" and length < SHRINK_MIN_LEN_V15:
         return None
@@ -215,9 +256,20 @@ def tier_target(state: GameState, items: dict, tracker, now: float, tick_s: floa
     return (cell, kind, value if value is not None else 1.0, d)
 
 
+def core_speed_any_level() -> bool:
+    """flow_core.SPEED_ANY_LEVEL_V18C (the core takes the lightning at every level), read now (tests and --mod flip it)."""
+    try:
+        from . import flow_core as _fc
+    except Exception:           # pragma: no cover - flow_core is part of the package
+        return False
+    return bool(getattr(_fc, "SPEED_ANY_LEVEL_V18C", False))
+
+
 def speed_target(tick_s=None) -> bool:
     """Lightning is a target (and not an obstacle) at this tick."""
     if ITEMS_V14 and ITEM_TIERS and TIERS_V15 and SPEED_ALL_LEVELS_V15:
+        return bool(ITEMS_V13 and TAKE_SPEED)
+    if SPEED_FOLLOW_CORE_V18C and core_speed_any_level():
         return bool(ITEMS_V13 and TAKE_SPEED)
     return bool(ITEMS_V13 and TAKE_SPEED and (tick_s is None or tick_s * 1000.0 >= SPEED_MIN_TICK_MS))
 
@@ -334,15 +386,53 @@ class ItemTracker:
     seen: list = field(default_factory=list)            # (t, kind, cell)
     new_events: list = field(default_factory=list)
     target: Optional[tuple] = None                      # v14: the item cell the controller is heading for
+    pending_pick: dict = field(default_factory=dict)    # v18.3: cell -> (kind, t_first, t_missing, frames missing)
+    pick_cancels: int = 0                               # v18.3: pending pickups seen again (misreads)
+    late_cells: set = field(default_factory=set)        # v18.7: vanished cells held for a late pickup confirm
+    late_pick_t: dict = field(default_factory=dict)     # v18.7: kind -> vanish time of a late-confirmed pickup
+
+    def _take(self, kind, cell, t0, t, picked, extra=None) -> None:
+        picked.append(kind)
+        self.taken.append((t, kind, cell))
+        if kind in EFFECT_S:
+            self.effects[kind] = t + EFFECT_S[kind]
+        if kind == "shield":
+            self.shield_since = t
+        ev = {"ev": "item_taken", "kind": kind, "cell": list(cell), "visible_s": round(t - t0, 2)}
+        if extra:
+            ev.update(extra)
+        self.new_events.append(ev)
+
+    def _pending_update(self, state: GameState, items: dict, now: float, picked: list) -> None:
+        """v18.3 (PICK_CONFIRM_V18D): confirm or cancel the pickups that vanished beside the head."""
+        front = set(state.snake[:TAKEN_PATH_CELLS] if TAKEN_ON_PATH else state.snake[:1])
+        for cell, (kind, t0, tm, n) in list(self.pending_pick.items()):
+            if cell in items:
+                del self.pending_pick[cell]
+                self.pick_cancels += 1
+                if items[cell] == kind:
+                    self.first_seen[cell] = (kind, t0)      # a misread: the item keeps its first sighting
+                self.new_events.append({"ev": "item_pick_cancel", "kind": kind, "cell": list(cell),
+                                        "missing_s": round(now - tm, 3)})
+                continue
+            n += 1
+            if cell in front or (n >= PICK_CONFIRM_FRAMES and now - tm >= PICK_CONFIRM_S):
+                del self.pending_pick[cell]
+                self._take(kind, cell, t0, tm, picked, {"confirm_s": round(now - tm, 3)})
+            else:
+                self.pending_pick[cell] = (kind, t0, tm, n)
 
     def update(self, state: GameState, items: dict, now: float) -> list:
         """``items``: cell -> kind seen this frame. Returns the kinds picked up by the head this frame."""
         picked = []
         head = state.snake[0] if state.snake else None
+        if self.pending_pick:
+            self._pending_update(state, items, now, picked)
         for cell, kind in items.items():
             old = self.first_seen.get(cell)
             if old is None:
                 back = self.gone.pop(cell, None)
+                self.late_cells.discard(cell)
                 if back is not None and back[0] == kind and now - back[2] <= FLICKER_S:
                     self.first_seen[cell] = (kind, back[1])     # flicker: keep the original lifetime
                     continue
@@ -360,33 +450,42 @@ class ItemTracker:
                 self.gone[cell] = (kind, t0, now)
                 continue
             if head is not None and (abs(head[0] - cell[0]) + abs(head[1] - cell[1]) <= 1 or cell in front):
-                picked.append(kind)
-                self.taken.append((now, kind, cell))
-                if kind in EFFECT_S:
-                    self.effects[kind] = now + EFFECT_S[kind]
-                if kind == "shield":
-                    self.shield_since = now
-                self.new_events.append({"ev": "item_taken", "kind": kind, "cell": list(cell),
-                                        "visible_s": round(now - t0, 2)})
+                if PICK_CONFIRM_V18D and cell not in front:
+                    self.pending_pick[cell] = (kind, t0, now, 1)    # beside the head only: confirmed next frames
+                    continue
+                self._take(kind, cell, t0, now, picked)
             else:
                 self.gone[cell] = (kind, t0, now)
+                if LATE_TAKEN_V18I and now - t0 < item_lifetime() - LATE_TAKEN_EXPIRY_S:
+                    self.late_cells.add(cell)       # v18.7: taken if the head enters the cell within FLICKER_S
+                    continue
                 self.new_events.append({"ev": "item_expired", "kind": kind, "cell": list(cell),
                                         "visible_s": round(now - t0, 2)})
-        if TRIPLE_TAKEN_V18F:
+        if TRIPLE_TAKEN_V18F or LATE_TAKEN_V18I:
             front = set(state.snake[:TAKEN_PATH_CELLS] if TAKEN_ON_PATH else state.snake[:1])
             for cell, (kind, t0, tg) in list(self.gone.items()):
-                if kind == "triple" and cell in front and cell not in items and now - tg <= FLICKER_S:
+                if cell not in front or cell in items or now - tg > FLICKER_S:
+                    continue
+                if TRIPLE_TAKEN_V18F and kind == "triple":
                     del self.gone[cell]
+                    self.late_cells.discard(cell)
                     picked.append(kind)
                     self.taken.append((now, kind, cell))
                     self.effects[kind] = now + EFFECT_S[kind]
                     self.new_events.append({"ev": "item_taken", "kind": kind, "cell": list(cell),
                                             "visible_s": round(now - t0, 2), "late_confirm": True})
+                elif LATE_TAKEN_V18I and cell in self.late_cells:
+                    # v18.7: the pickup happened on the server at the vanish frame: effects run from then
+                    del self.gone[cell]
+                    self.late_cells.discard(cell)
+                    self.late_pick_t[kind] = tg
+                    self._take(kind, cell, t0, tg, picked, {"late_confirm": True, "confirm_s": round(now - tg, 3)})
         for cell in [c for c, g in self.gone.items() if now - g[2] > FLICKER_S]:
-            if TRIPLE_TAKEN_V18F and self.gone[cell][0] == "triple":
+            if (TRIPLE_TAKEN_V18F and self.gone[cell][0] == "triple") or cell in self.late_cells:
                 kind, t0, tg = self.gone[cell]
                 self.new_events.append({"ev": "item_expired", "kind": kind, "cell": list(cell),
                                         "visible_s": round(tg - t0, 2)})
+            self.late_cells.discard(cell)
             del self.gone[cell]
         for k, until in list(self.effects.items()):
             if now >= until:
