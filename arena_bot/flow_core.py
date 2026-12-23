@@ -190,7 +190,7 @@ ITEM_ORDER_V18I = True      # 4: a later item of an order counts when reached wi
                             #    when taken food first). False: the v18.6 margins
 ITEM_ORDER_RATIO_V18I = 1.15
 ITEM_ORDER_SLACK_V18I = 1.0
-MEAL_GUARD_OFF_V18I = True  # 5: no level-end meal guard (the user reads the circling as "not going for food").
+MEAL_GUARD_OFF_V18I = True  # 5: no level-end meal guard (it circled near the food).
                             #    False: MEAL_GUARD_V18D decides as in v18.6
 
 

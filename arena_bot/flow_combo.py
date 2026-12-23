@@ -65,6 +65,11 @@ SCORE_DEDUP_V198 = True
 # before the first triple abandons at once when the threshold is at least RESTART_DEAD_MIN_THR (no x2 left: the round
 # cannot reach 40M). RESTART_THR_V1910 is the one number to change: 300 (board unknown, default), 500 (the board shows
 # the best single game), 150 (the board sums the day).
+# v19.13: the threshold is in *effective points* E (final ~ 3^10 x E): the projection already applies the x2, so an
+# open combo is compared as 2 s0 and a fired or dead one as s0. 50M needs E ~ 847 (s0 ~ 424 with the x2 still to come).
+# 500 (the best-single-game value: keeps the rounds whose final projects to >= ~ 30M) is supported and tested, but the
+# default stays 300 (at 500 the best round of a live session, s0 462 with the combo done, 1.16M, would have been
+# abandoned). settings.json "snake_restart_threshold" overrides it.
 RESTART_THR_V1910 = 300
 RESTART_DEAD_MIN_THR = 300
 T1_BOARD_WAIT_S = 3.0       # a board / tracker triple pickup with no HUD x3 step this long after it: s0 = HUD // 3

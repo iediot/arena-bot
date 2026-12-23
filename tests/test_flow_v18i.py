@@ -75,7 +75,7 @@ class Defaults(unittest.TestCase):
         self.assertEqual((p.short_item_ratio, p.short_item_slack_s), (1.15, 1.0))
         self.assertFalse(p.meal_guard)
         from arena_bot import appinfo
-        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.12")    # v19.12 tree (was v19.11, v19.10, v19.9, v19.8, v19.7, v19.6, v19.5, v19.4, v19.3, v19.2, v19.1, v19, v18.7)
+        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.13")    # v19.13 tree (was v19.12, v19.11, v19.10, v19.9, v19.8, v19.7, v19.6, v19.5, v19.4, v19.3, v19.2, v19.1, v19, v18.7)
 
 
 # ------------------------------------------------------------------------------------------------ phase fit

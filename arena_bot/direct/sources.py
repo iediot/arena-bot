@@ -113,8 +113,12 @@ class BridgeSource(_QueueSource):
         self.origin_ok = origin_ok
         self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.srv.bind((host, port))
-        self.srv.listen(2)
+        try:
+            self.srv.bind((host, port))
+            self.srv.listen(2)
+        except OSError:
+            self.srv.close()                # maze-script: a busy port no longer leaks the socket
+            raise
         self.port = self.srv.getsockname()[1]
         self.stop_event = threading.Event()
         self.clients = 0

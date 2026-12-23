@@ -264,7 +264,7 @@ class SettingsAndLockTest(unittest.TestCase):
     def test_names(self):
         self.assertEqual(appinfo.APP_NAME, 'Arena Bot')
         self.assertEqual(appinfo.GAME_LABELS, {'maze': 'Maze', 'flow': 'Snake'})
-        self.assertTrue(appinfo.version_line().startswith('1.4.0'))
+        self.assertTrue(appinfo.version_line().startswith('1.5.0'))
 
     def test_one_lock_for_both_games(self):
         # The lock path does not depend on the game: a Maze bot and a Snake bot exclude each other.

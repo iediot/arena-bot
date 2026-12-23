@@ -83,8 +83,14 @@ class _Settings:
         self._env = os.environ.get(appinfo.SETTINGS_ENV)
         os.environ[appinfo.SETTINGS_ENV] = os.path.join(self._dir, "settings.json")
         self._sw = (Controller.RESTART_GATE_V1910, Controller.RESTART_LOG_V1910)
+        # v19.13: the build default is 500 and the verdict may come at the triple's spawn (test_flow_v1913); these
+        # tests pin v19.11's rules: threshold 300 (settings), decided at the pickup
+        appinfo.save_settings({"snake_restart_threshold": 300})
+        self._spawn = FlowDirectState.RESTART_AT_SPAWN_V1913
+        FlowDirectState.RESTART_AT_SPAWN_V1913 = False
 
     def tearDown(self):
+        FlowDirectState.RESTART_AT_SPAWN_V1913 = self._spawn
         Controller.RESTART_GATE_V1910, Controller.RESTART_LOG_V1910 = self._sw
         if self._env is None:
             os.environ.pop(appinfo.SETTINGS_ENV, None)
@@ -524,6 +530,9 @@ class Screen:
     def displays(self):
         return [Rect(0, 0, 1600, 1200)]
 
+    def target_window_bounds(self):
+        return (0, 0, 1600, 1200)       # v19.13 WINDOW_ONLY: the Chrome window fills the display
+
     def capture(self, bounds, native=False):
         x, y, w, h = map(int, bounds)
         self.captures.append((x, y, w, h))
@@ -680,6 +689,14 @@ class TestAutoRestart(_Settings, unittest.TestCase):
         self.assertEqual(screen.clicks, [])
 
     def test_notice_when_no_button_appears(self):
+        saved = ScriptRestart.SCAN_BUDGET_V1913
+        ScriptRestart.SCAN_BUDGET_V1913 = False      # v19.13 stops at MAX_SCANS (about 20 s) before this notice
+        try:
+            self._notice_when_no_button_appears()
+        finally:
+            ScriptRestart.SCAN_BUDGET_V1913 = saved
+
+    def _notice_when_no_button_appears(self):
         clock, screen = Clock(), Screen()
         rs = restarter(screen, clock=clock)
         said = []

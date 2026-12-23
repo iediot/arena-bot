@@ -524,7 +524,7 @@ class Defaults(unittest.TestCase):
         self.assertEqual(flow_core.SPEED_NEVER_LEVEL_V18D, 4)
         self.assertTrue(flow_core.SPEED_NEVER_L5_V18D)
         from arena_bot import appinfo
-        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.12")   # v19.12 tree (was v19.11, v19.10, v19.9, v19.8, v19.7, v19.6, v19.5, v19.4, v19.3, v19.2, v19.1, v19, v18.7)
+        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.13")   # v19.13 tree (was v19.12, v19.11, v19.10, v19.9, v19.8, v19.7, v19.6, v19.5, v19.4, v19.3, v19.2, v19.1, v19, v18.7)
 
 
 # v18.6 (flow_core SHORT_ROUTE_V18H / SHORT_ORDER_V18H, tests/test_flow_v18h.py): the route tests of this module check

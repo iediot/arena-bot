@@ -880,6 +880,46 @@ class Sprite:
     gold_score: float = 0.0    # colour|white silhouette IoU vs. the goldRush diamond
 
 
+def blind_walk(start, heading, first_s, cell_s, elapsed_s, hints, passable, neighbor, covered, max_out_s=None):
+    """v19b BLIND_DR_V19B: where a player hidden under the effect label / score popup is now.
+
+    ``start``: the cell it was last seen on, moving along ``heading`` (None: standing); its next cell change came
+    ``first_s`` after that sighting, then one every ``cell_s``. ``hints``: [(direction, act_s)] of the keys the bot
+    sent, ``act_s`` relative to the sighting (when the key can act). As in the game (passive capture: 85 of 85 keys
+    that were illegal on arrival acted at the first cell where they became legal), the newest key that can act is
+    the buffered direction, taken at the first cell where it is legal. The player stops at walls.
+    ``covered``: cells where the player cannot be seen; a step into any other cell would have been seen, so the walk
+    waits there for ``max_out_s`` (default one cell time, timing jitter) and then gives up.
+    Returns (cell, heading, cells moved) or None (it must have come out into view: genuinely not found)."""
+    cell, d, moved = start, heading, 0
+    hints = sorted(hints or (), key=lambda h: h[1])
+    max_out_s = cell_s if max_out_s is None else max_out_s
+    k = 0
+    while True:
+        t_k = first_s + k * cell_s
+        if t_k > elapsed_s or k > 400:
+            break
+        k += 1
+        want = None
+        for hd, act in hints:
+            if act <= t_k:
+                want = hd
+        if want is not None and passable(*neighbor(cell, want)):
+            d = want
+        if d is None:
+            continue
+        nxt = neighbor(cell, d)
+        if not passable(*nxt):
+            continue                    # stopped at a wall; a later key may still turn it
+        if nxt not in covered:
+            if elapsed_s - t_k > max_out_s:
+                return None             # it would be in view by now
+            break
+        cell = nxt
+        moved += 1
+    return cell, d, moved
+
+
 _DIRS = (Direction.UP, Direction.RIGHT, Direction.DOWN, Direction.LEFT)
 _OPPOSITE = {Direction.UP: Direction.DOWN, Direction.DOWN: Direction.UP,
              Direction.LEFT: Direction.RIGHT, Direction.RIGHT: Direction.LEFT}
@@ -946,6 +986,9 @@ class IQOSMazeTracker:
         """Forget everything learned over time (not the board-geometry lock)."""
         self._allowed_open: np.ndarray | None = None      # accepted genuine open area (REQ-CV-2)
         self._hidden_since = None
+        self._turn_hints = []               # v19b: [(direction, act ts)] of the bot's last keys (set_motion_hint)
+        self.last_player_estimated = False  # v19b: this frame's player is the blind_walk estimate
+        self.last_covered_cells: frozenset[Cell] = frozenset()
         self.banner_cells: frozenset[Cell] = frozenset()
         self._flip = None
         self._pellets: frozenset[Cell] = frozenset()
@@ -1188,6 +1231,35 @@ class IQOSMazeTracker:
     HIDDEN_CELL_S = 0.19          # slowest live cell time (163 ms on 21x15) + margin
     HIDDEN_MIN_S = 0.25           # beyond the controller's 0.2 s transient grace
     HIDDEN_MAX_OVERLAY = 20       # cells: pill / toast cover <= ~12 (v16.10; used 32 for the banner zone)
+    # v19b BLIND_DR_V19B (60 % of vision freezes and all 27
+    # watchdog guess keys were at the top / bottom centre). The hidden player is dead-reckoned from its last sighting
+    # one cell per tick (the controller's measured tick, ``set_motion_hint``) along its heading, taking the bot's last
+    # key where it becomes legal (the game buffers it), stopping at walls, through the cells under the label / popup
+    # AND the cells beside it (banner zone, for the player only: walls and pellets keep the v16.10 reading).
+    # Reported from the first unseen frame (no HIDDEN_MIN_S wait): the controller plans the next turn from the
+    # estimate. ``last_player_estimated`` / ``last_covered_cells`` tell the controller. Off: (wall stop only,
+    # after the dwell, the heading seen last; the 16:02 L1 61.45 s stop: the "right" key had turned it, kept it
+    # at (9,13) heading down for 1.3 s while it stood at the (11,13) wall).
+    BLIND_DR_V19B = True
+    BLIND_MAX_COVER = 40          # covered cells incl. the side band (the banner zone of a 6-cell pill is ~24)
+    BLIND_CELL_MIN_S = 0.06       # plausible controller cell times (speed effect ~0.07 s, L1 0.17 s)
+    BLIND_CELL_MAX_S = 0.30
+
+    def set_motion_hint(self, direction, act_ts: float | None, cell_s: float | None = None) -> None:
+        """v19b: the controller sent ``direction`` at a time such that it can act from ``act_ts`` (this tracker's
+        clock); ``cell_s``: its measured cell time. Used only while the player is hidden (``blind_walk``)."""
+        hints = getattr(self, "_turn_hints", None)
+        if hints is None:
+            hints = self._turn_hints = []
+        if direction is None or act_ts is None:
+            hints.clear()
+        elif hints and hints[-1][0] is direction:
+            pass                        # a repeat of the newest key: its first copy may act first
+        else:
+            hints.append((direction, float(act_ts)))
+            del hints[:-8]
+        if cell_s is not None and self.BLIND_CELL_MIN_S <= float(cell_s) <= self.BLIND_CELL_MAX_S:
+            self._cell_hint = float(cell_s)
 
     # effect-label pill (top centre, on the perimeter row) / score toast (bottom centre). Measured on the v16.8 /
     # v16.10 recordings: the pill is 2.7-5.6 cells wide and 1.1-1.4 cells high,
@@ -1304,6 +1376,56 @@ class IQOSMazeTracker:
             self.wall_flips_held = getattr(self, "wall_flips_held", 0) + int(hold.sum())
         return walls
 
+    def _hidden_player_v19b(self, covered, passable, ts, cols, rows):
+        """BLIND_DR_V19B: the dead-reckoned hidden player (see ``blind_walk``), or None."""
+        if not covered or self._player_pos is None or self._player_ts is None:
+            return None
+        if len(covered) > self.BLIND_MAX_COVER or any(2 < r < rows - 3 for _c, r in covered):
+            return None
+        if getattr(self, "_hidden_since", None) is None:
+            seen_at = self._player_ts
+            if not 0 <= ts - seen_at <= 1.5:
+                return None
+            self._hidden_since = seen_at
+            px, py = self._player_pos
+            self._hidden_from = (int(round(px)) % cols if self.wrap else int(round(px)), int(round(py)))
+            self._hidden_dir = self._direction
+            # where along the heading the sprite centre was: the next cell change comes when it crosses the edge
+            off = 0.0
+            if self._hidden_dir is not None:
+                dx, dy = self._hidden_dir.delta
+                off = (px - round(px)) * dx + (py - round(py)) * dy
+            self._hidden_off = max(-0.5, min(0.5, off))
+        since = self._hidden_since
+        if ts - since > self.HIDDEN_MAX_S:
+            return None
+        start = self._hidden_from
+        near = start in covered or any(
+            ((start[0] + dx) % cols, (start[1] + dy) % rows) in covered
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+        if not near or not passable(*start):
+            return None
+        cell_s = getattr(self, "_cell_hint", None) or self.HIDDEN_CELL_S
+        hints = list(getattr(self, "_turn_hints", None) or ())
+        # keys that can act after the sighting, plus the newest one before it (it may still be buffered)
+        before = [h for h in hints if h[1] <= since]
+        rel = [(h[0], h[1] - since) for h in (before[-1:] + [h for h in hints if h[1] > since])]
+
+        def neighbor(c, d):
+            dx, dy = d.delta
+            return (((c[0] + dx) % cols, (c[1] + dy) % rows) if self.wrap else (c[0] + dx, c[1] + dy))
+
+        first = (0.5 - self._hidden_off) * cell_s
+        res = blind_walk(start, self._hidden_dir, first, cell_s, ts - since, rel, passable, neighbor, covered)
+        if res is None:
+            return None
+        cell, _d, _n = res
+        if cell not in covered and ts - since > first + cell_s:
+            return None                 # standing on a cell in view and still not seen: genuinely not found
+        self.hidden_reports = getattr(self, "hidden_reports", 0) + 1
+        self.blind_reports = getattr(self, "blind_reports", 0) + 1
+        return Sprite("player", (float(cell[0]), float(cell[1])), (0.8, 0.8), 0.3, 0.5, 1.0, 90.0)
+
     def _hidden_player(self, overlay_cells, passable, ts, cols, rows):
         if (not self.HIDDEN_PLAYER or not overlay_cells or self._player_pos is None
                 or self._player_ts is None):
@@ -1350,6 +1472,7 @@ class IQOSMazeTracker:
     # -- main entry
     def observe(self, rgb: Any, timestamp: float | None = None) -> MazeObservation:
         ts = time.monotonic() if timestamp is None else float(timestamp)
+        self.last_player_estimated = False
         try:
             img = _to_rgb_u8(rgb)
         except ValueError as exc:
@@ -1645,11 +1768,20 @@ class IQOSMazeTracker:
         # ---- sprites -> cells
         players = [sp for kind, sp in sprite_boxes if kind == "player"]
         self.last_sprites = tuple(sprites)
+        cover = set(overlay_cells) | set(banner)
+        if self.BLIND_DR_V19B:
+            cover |= self._banner_zone(overlay_boxes, cols, rows)      # the side band: player (and flames) only
+        self.last_covered_cells = frozenset(cover)
+        self.last_player_estimated = False
         if not players:
-            hidden = self._hidden_player(overlay_cells | banner, passable, ts, cols, rows)
+            if self.BLIND_DR_V19B and self.HIDDEN_PLAYER:
+                hidden = self._hidden_player_v19b(cover, passable, ts, cols, rows)
+            else:
+                hidden = self._hidden_player(overlay_cells | banner, passable, ts, cols, rows)
             if hidden is None:
                 return MazeObservation(None, "player not found")
             players = [hidden]
+            self.last_player_estimated = True
         else:
             self._hidden_since = None
         if len(players) > 1:

@@ -33,7 +33,8 @@ def build(transport: str, send_keys: bool, make_io: Optional[Callable] = None, c
     return src, sender
 
 
-def build_restarter(sender, make_io: Optional[Callable] = None, roi=None):
+def build_restarter(sender, make_io: Optional[Callable] = None, roi=None, meta: Optional[Callable] = None,
+                    game: str = 'flow'):
     """v19.11: the auto restart (autorestart.ScriptRestart) on the vision bot's DesktopIO: the extension's key
     sender's own io, else a new one (CDP keys). None when it is switched off or the native layer is unavailable."""
     from .autorestart import ScriptRestart
@@ -45,7 +46,8 @@ def build_restarter(sender, make_io: Optional[Callable] = None, roi=None):
             from ..platform import DesktopIO     # this OS's backend
             make_io = DesktopIO
         io = make_io()
-    return ScriptRestart(io, roi)
+    # v19.13: meta = the page's status (extension 1.2.0 button report); maze-script: game 'maze'
+    return ScriptRestart(io, roi, meta=meta, game=game)
 
 
 def run_script(kind: str, send_keys: bool, transport: str, cancel, publish: Callable[[str], None],
@@ -54,8 +56,14 @@ def run_script(kind: str, send_keys: bool, transport: str, cancel, publish: Call
     """Returns the stop reason. ``built``: an already built (source, sender) (tests). ``roi``: the Snake board's
     calibrated screen region (the restart scan's quick area; None: whole-window scans only). ``restarter``: an
     already built auto restart (tests); built here for a real run with keys."""
+    if kind == 'maze':
+        # maze-script: Maze has its own loop (direct/maze_bot.py; the app worker calls run_maze_script directly so
+        # it can fall back to vision). Called here without a vision fallback it plays from the socket only.
+        from .maze_bot import run_maze_script
+        return run_maze_script(send_keys, transport, cancel, publish, make_io=make_io, record=record, roi=roi,
+                               restarter=restarter).why
     if kind != 'flow':
-        return 'Script mode plays Snake only (Maze: use Vision)'
+        return 'Script mode plays Snake and Maze only'
     try:
         src, sender = built if built is not None else build(transport, send_keys, make_io)
     except OSError as exc:
@@ -72,7 +80,7 @@ def run_script(kind: str, send_keys: bool, transport: str, cancel, publish: Call
             rec = None
     if restarter is None and built is None and send_keys:
         try:
-            restarter = build_restarter(sender, make_io, roi)
+            restarter = build_restarter(sender, make_io, roi, meta=lambda: getattr(src, 'meta', None) or {})
         except Exception as exc:
             publish(f'Auto restart unavailable ({type(exc).__name__}) · press "Începe din nou" after each round')
             restarter = None

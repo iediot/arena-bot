@@ -34,8 +34,8 @@ def item(rs, t0, cell, kind, life, eaten, level=1, after=0.6, hud=None):
 class Tag(unittest.TestCase):
     def test_tag_and_defaults(self):
         from arena_bot.controller import Controller
-        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.12")    # v19.12 tree (was v19.11, v19.10, v19.9, v19.8, v19.7, v19.6)
-        self.assertEqual(appinfo.MAZE_PLANNER_TAG, "v16.12+")
+        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.13")    # v19.13 tree (was v19.12, v19.11, v19.10, v19.9, v19.8, v19.7, v19.6)
+        self.assertEqual(appinfo.MAZE_PLANNER_TAG, "v24")    # maze v19 (was v18, v16.12+)    # v19.13: maze v17 reverted (v19.12 had v16.12+pf)
         self.assertTrue(Controller.COMBO50_V196)
         self.assertTrue(Controller.CLOCK_FALLBACK_V196)
         self.assertIn(Controller.T10_SURVIVE_V196, (True, False))

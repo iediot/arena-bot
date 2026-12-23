@@ -199,7 +199,8 @@ class NeverClearWhileHunting(unittest.TestCase):
             pl = _fresh()
             plan = pl.choose(_one_dot_board(dots=dots, edible_enemies=frozenset({(3, 1)})))
             self.assertEqual(pl.v14stats["errors"], 0)
-            self.assertTrue(pl.farming_now)
+            if len(dots) == 1:
+                self.assertTrue(pl.farming_now)      # keep-one: farming starts when only the kept dot is left
             self.assertFalse(all(d in plan.path for d in dots), (dots, plan.path))
             self.assertNotIn("direct_hunt", pl.v14stats)
 

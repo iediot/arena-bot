@@ -641,11 +641,28 @@ class DesktopWorker(QThread):
     def run(self):
         if self.source=='script':
             return self._run_script()
+        self._run_vision()
+        self.stopped.emit(self._vision_reason)
+    def _run_vision(self,resume=None,countdown=True):
+        """The vision loop. Sets ``_vision_reason`` (and returns it). maze-script: ``resume`` (Maze script mode's
+        fallback): a callable polled every loop; when it returns True the loop ends with
+        direct.maze_bot.RESUME_REASON so script play takes over again. ``countdown`` False: no 'Focus ... 3 2 1'."""
         io=None
         reason='Stopped'
         activity=None
         prev_switch=None
+        capture=None
+        self._vision_reason=reason
         try:
+            if resume is None and self.kind=='maze':
+                # maze-script: an ordinary vision game also records the game socket (extension + bridge, read-only)
+                try:
+                    from .appinfo import maze_capture_enabled
+                    if maze_capture_enabled():
+                        from .direct.maze_bot import PassiveCapture
+                        capture=PassiveCapture.start()
+                except Exception:
+                    capture=None
             if self.kind=='flow' and self.WORKER_PRIORITY_V18D:
                 # v18d (B3): this thread at QoS USER_INTERACTIVE (no-op off macOS / on failure) and 1 ms GIL
                 # hand-offs between the worker, capture, recorder and HUD threads
@@ -666,10 +683,10 @@ class DesktopWorker(QThread):
             if self.profile.engine in ('iqos-flow','iqos-maze'):
                 from .restart import RestartAutomation
                 restart=RestartAutomation(enabled=self.send_keys,game=self.kind)
-            for n in range(self.countdown_s,0,-1):
+            for n in range(self.countdown_s if countdown else 0,0,-1):
                 self.publish(None,None,f'Focus {TARGET_NAME} and the game canvas · {n}')
                 if self.cancel.wait(1):
-                    return
+                    return reason
             focus=getattr(io,'focus_target',None)
             if focus is not None:
                 focus()
@@ -677,7 +694,7 @@ class DesktopWorker(QThread):
                     if io.frontmost():
                         break
                     if self.cancel.wait(.025):
-                        return
+                        return reason
             continuous=self.profile.engine in ('iqos-flow','iqos-maze')
             def controller_factory():
                 cfg=vision_config(self.profile)
@@ -755,6 +772,10 @@ class DesktopWorker(QThread):
                 try:
                     if io.emergency_pressed():
                         reason='Escape pressed'
+                        break
+                    if resume is not None and resume():
+                        from .direct.maze_bot import RESUME_REASON
+                        reason=RESUME_REASON
                         break
                     if not io.frontmost():
                         if not continuous:
@@ -989,10 +1010,43 @@ class DesktopWorker(QThread):
                     sys.setswitchinterval(prev_switch)
                 except Exception:
                     pass
+            if capture is not None:
+                try:
+                    capture.stop()
+                except Exception:
+                    pass
+            end_activity(activity)
+            self._vision_reason=reason
+        return reason
+    def _run_maze_script(self):
+        """maze-script: Maze from the game socket (arena_bot/direct/maze_bot.py), the vision loop while the feed is
+        down (no countdown; it hands back as soon as a level is in sync again)."""
+        from .direct.maze_bot import run_maze_script
+        reason='Stopped'
+        activity=None
+        try:
+            activity=begin_activity()
+            def vision(resume):
+                self.source='vision'
+                try:
+                    return self._run_vision(resume=resume,countdown=resume is None)
+                finally:
+                    self.source='script'
+            out=run_maze_script(self.send_keys,self.transport,self.cancel,
+                                lambda text:self.publish(None,None,text),roi=getattr(self.profile,'roi',None),
+                                vision=vision,auto=self.auto,wrap=bool(getattr(self.profile,'wrap',True)))
+            reason=out.why or reason
+            if out.kind=='switch' and out.game:
+                self.switch_to=out.game
+        except Exception as exc:
+            reason=f'{type(exc).__name__}: {exc}'
+        finally:
             end_activity(activity)
             self.stopped.emit(reason)
     def _run_script(self):
         """direct-v1 script mode: no capture, no OCR; see arena_bot/direct/app_glue.py."""
+        if self.kind=='maze':
+            return self._run_maze_script()
         from .direct.app_glue import run_script
         reason='Stopped'
         activity=None

@@ -61,6 +61,10 @@ class DirectStats:
     landing_swapped: int = 0            #   ... -> the other turn instead
     landing_kept: int = 0               #   ... every move fatal: the planner's turn kept
     outside_inputs: int = 0             # v19.12 OUTSIDE_INPUT: changeDirection sends no bot press explains
+    freeze_targets: int = 0             # v19.13 FREEZE_TAKE: plans that route to the snowflake
+    food_first: int = 0                 # v19.13 FOOD_FIRST: plans that eat the food before the item
+    loop_breaks: int = 0                # v19.13 LOOP_BREAK: plans made again without turn pairs
+    stall_late: int = 0                 # v19.13 STALL_LATE: decisions planned late-safe after a tick gap
 
 
 class DirectFlowController:
@@ -83,6 +87,10 @@ class DirectFlowController:
     # 100-199) completed 40/100 with play-on vs 73/100 with survive (33 T10 rounds lost, mostly L5 bars / body with a
     # long snake); the gate allowed at most -2. Off = the vision policy mirrored, as v19.11b.
     T10_PLAY_ON = False
+    # v19.13: with T10_PLAY_ON, the post-T10 plans are flow_simple play-on plans (plan(playon=True): late-safe legs,
+    # more end slack, a late-safe fallback that heads for the target instead of looping on the tail). Off: v19.12's
+    # play-on (the pre-T10 planner unchanged).
+    PLAYON_SAFE_V1913 = True
     # v19.12: ``careful`` plans (Controller.CAREFUL_T10_V1910, on with PLAY_ON_V199 in vision) are never made here:
     # they detour around turn pairs / exact-tick turns, a vision timing hedge Script mode's exact timing does not need.
     CAREFUL_T10 = False
@@ -96,6 +104,27 @@ class DirectFlowController:
     DIRECT_MIN_GAP: Optional[int] = None  # 1: back-to-back turns are ordinary moves (the client queues the second)
     DIRECT_HELMET_WRAP = False           # plan through the border while the helmet has > path time left
     PAIR_START = True                    # the walked state's last turn (a queued key) may be the first of a pair
+    # v19.13 (live: one round circled the food for 26.7 s; v19.11b: 5 loops of
+    # 15-48 s): the bot's own key that just acted on time (confirmed this tick, one tick after its press) may also be
+    # the first of a pair. Script mode presses one key per decision and decides every tick, so the pair's second key
+    # is pressed now and acts on the next step (94.8 % live); flow_simple's K2-late copy check (PAIR_K2LATE_V199)
+    # still refuses a pair whose second key arriving one step late would be fatal. Before: pair_start only while the
+    # first key was still in flight, so the planner refused the second turn, went straight and planned a new pair.
+    PAIR_LANDED_V1913 = True
+    # v19.13 backstop: the same (head, heading, first target) planned again LOOP_MIN_MOVES or more head moves later with
+    # no meal in between (a lap) -> plan this tick with free pairs off (fs.FREE_PAIR_TP), and note "loop_break". (Two
+    # decisions on one head, e.g. foodEaten then gameTick, are not a lap.)
+    LOOP_BREAK_V1913 = True
+    # v19.13 (harness seed 162): a server stall ends with its tick and, 20-60 ms later, a catch-up tick that does not
+    # read the inbox (live Script: 173 of 239 gaps > 300 ms were followed by a < 60 ms tick). A key decided on the
+    # stall's last tick then acts one cell late; a turn next to a barrier went into it. On: the first decision after a
+    # tick gap > STALL_GAP_X ticks plans with flow_simple plan(late_safe=True).
+    STALL_LATE_V1913 = True
+    STALL_GAP_X = 1.5
+    LOOP_MIN_MOVES = 4
+    # v19.13: notes for the recording (runner): landing-check vetoes, keyless straight-on decisions whose plan changed
+    # target or grew by 2+ moves, loop breaks. (at, kind, fields), the last 64; note_count grows forever.
+    NOTES_V1913 = True
     MAX_QUEUE = 2                        # the client's pendingDirections limit
     SENT_SEEN_S = 0.20                   # an outgoing changeDirection must show within this (when observable)
     LOST_TICKS = 2.5                     # unconfirmed this many ticks after the press: lost
@@ -118,6 +147,25 @@ class DirectFlowController:
     # goes straight on instead (when straight is safe; else the other turn when that is safe; else the planner's
     # turn is kept). The restart gate's deliberate crash keys are not checked. Off: v19.11.
     LANDING_CHECK_V1912 = True
+    # v19.13: a round abandoned at its first triple's spawn (FlowDirectState.RESTART_AT_SPAWN_V1913) crashes by a way
+    # that does not cross the triple (it is left on the board); with no such way, the plain nearest crash.
+    CRASH_AVOID_TRIPLE_V1913 = True
+    # v19.13: before the round's first triple, items left on the board block every spawn
+    # (spawns only on an empty board). Scissors and helmets are targets already (both modes); +10s stay skipped while
+    # the x50 combo is open (COMBO50: a +10 among the first three extras kills the x2). The snowflake was an obstacle:
+    # on, it is a target when reaching it plus its freeze is shorter than the block it would leave: route moves x tick
+    # + FREEZE_S + FREEZE_TAKE_MARGIN_S < its remaining life (and the level clock has that time plus 2 s). Off: v19.12.
+    FREEZE_TAKE_V1913 = True
+    FREEZE_S = 5.0                       # slowDown duration (the server's item definition: 5000 ms)
+    FREEZE_TAKE_MARGIN_S = 0.5
+    # v19.13: no key while the snake is frozen (activeEffects.slowDown): a key sent then is applied when the freeze
+    # ends, long after the bot counted it lost. The first move after a freeze is straight on (a snowflake target needs
+    # that move to be safe: flow_simple._end_ok). Off: v19.12 (keys as usual).
+    FREEZE_HOLD_V1913 = True
+    # v19.13: before the round's first triple is eaten, plan "food, then the item" when the
+    # food is on a shortest walk to the item (flow_simple.FOOD_FIRST_V1913 / FOOD_FIRST_EXTRA): +1 point per such card.
+    # Off: v19.12 (the item first; the legs step around the food).
+    FOOD_FIRST_V1913 = True
 
     def __init__(self, state: Optional[FlowDirectState] = None, observes_outgoing: bool = False,
                  clock=time.monotonic):
@@ -136,6 +184,14 @@ class DirectFlowController:
         self.outside_count = 0              # v19.12: outside presses ever seen (the runner logs on growth)
         self._lost_recent: List[_Press] = []
         self._thr = None                    # (round_no, threshold)
+        self._k1_landed = -1                # v19.13 PAIR_LANDED: the tick on which the bot's key acted on time
+        self._loop_seen: dict = {}          # v19.13 LOOP_BREAK: (head, heading, target) -> move count, since the last meal
+        self._loop_moves = 0                # head moves seen (a decision on the same head is not a new move)
+        self._loop_head = None
+        self._loop_mark = None              # (round_no, level, total_score) of that set
+        self._prev_plan = None              # v19.13 notes: (first target, moves) of the last plan
+        self.notes: List[tuple] = []        # v19.13: (at, kind, fields)
+        self.note_count = 0
 
     # -- policy ------------------------------------------------------------------------------------------------
     def _policy(self):
@@ -152,13 +208,19 @@ class DirectFlowController:
             t10 = False                     # v19.12: Script mode plays on after T10
         return combo50, t10, surv_combo
 
+    def t10_state(self) -> bool:
+        """The round's end game: 10 triples eaten, or (FlowDirectState.T10_SPAWNS_V1913) 10 spawned and none left on
+        the board (the server's superFoodCounts: a missed triple is burned, no 11th can come)."""
+        st = self.state
+        return bool(st.triples_eaten >= self.TRIPLE_CAP or st.t10)
+
     def modes(self):
         """(skip kinds, survive) from exact round state; same meaning as Controller._v196_modes."""
         combo50, t10, surv_combo = self._policy()
         st = self.state
         combo = st.combo_state()
         skip = frozenset({"extra10"}) if combo50 and combo in ("empty", "open") else frozenset()
-        survive = bool(t10 and st.triples_eaten >= self.TRIPLE_CAP)
+        survive = bool(t10 and self.t10_state())
         if survive and surv_combo and combo == "open":
             survive = False
         return skip, survive
@@ -222,7 +284,10 @@ class DirectFlowController:
             return DirectDecision(None, tag, None, (), st.tick_index)
         from ..controller import Controller
         soft = st.effect_left_s("shield", now) > 0.0
-        d, k, _cells = Controller._v1910_crash_dir(COLS, ROWS, body, st.direction, st.obstacles, soft)
+        avoid = frozenset({st.item.cell}) if (self.CRASH_AVOID_TRIPLE_V1913 and st.triple_on_board()) else frozenset()
+        d, k, _cells = Controller._v1910_crash_dir(COLS, ROWS, body, st.direction, st.obstacles, soft, avoid)
+        if d is None and avoid:
+            d, k, _cells = Controller._v1910_crash_dir(COLS, ROWS, body, st.direction, st.obstacles, soft)
         if d is None:
             return DirectDecision(None, tag + " · no fatal cell in reach (helmet): straight on", None, (),
                                   st.tick_index)
@@ -258,6 +323,10 @@ class DirectFlowController:
             if p.outside:
                 continue                    # v19.12: not the bot's key: no delay statistics
             delay = st.tick_index - p.tick
+            if delay == 1 and not self.queue:
+                self._k1_landed = st.tick_index     # v19.13 PAIR_LANDED: it turned the head on the step just made
+            else:
+                self._k1_landed = -1
             if delay <= 1:
                 self.stats.confirmed_on_time += 1
             else:
@@ -365,7 +434,7 @@ class DirectFlowController:
         clk = st.clock_left(now)
         if clk is not None and clk > fs.end_meal_w() + 8.0:
             clk = None
-        if clk is not None and fs.END_MEAL_TIGHT_V1912 and st.triples_eaten >= self.TRIPLE_CAP:
+        if clk is not None and fs.END_MEAL_TIGHT_V1912 and self.t10_state():
             clk = None          # v19.12: no level-end meal guard once the round's 10 triples are eaten
             self.stats.t10_noguard += 1
         boost = bool((getattr(fs, "BOOST_STRICT_V1910", False) or getattr(fs, "BOOST_FB_LATE_V1910", False))
@@ -376,7 +445,7 @@ class DirectFlowController:
                 from ..controller import Controller as C
                 careful = bool(self.CAREFUL_T10 and getattr(C, "CAREFUL_T10_V1910", False)
                                and getattr(C, "PLAY_ON_V199", False)
-                               and not survive and st.triples_eaten >= self.TRIPLE_CAP)
+                               and not survive and self.t10_state())
             except Exception:
                 careful = False
         return clk, boost, careful
@@ -423,32 +492,119 @@ class DirectFlowController:
                 forced = ()
         skip, survive = self.modes()
         tick_s = st.tick_ms / 1000.0
+        if self.FREEZE_HOLD_V1913 and st.effect_left_s("slowDown", now) > 0.0:
+            return DirectDecision(None, "frozen (snowflake): no key until it ends", None, forced, st.tick_index)
         shield_left = st.effect_left_s("shield", now)
         wrap = bool(self.DIRECT_HELMET_WRAP and shield_left > tick_s * (len(body) + 4))
         clk, boost, careful = self._vision_inputs(now, survive)
+        take_freeze = self._take_freeze(body, heading, grow, items, life, tick_s, survive, now)
+        playon = bool(self.T10_PLAY_ON and self.PLAYON_SAFE_V1913 and not survive and self.t10_state())
+        food_first = bool(self.FOOD_FIRST_V1913 and not survive and st.t1 is None and not st.triples_eaten)
+        stall = bool(self.STALL_LATE_V1913 and st.tick_gaps and st.tick_gaps[-1] > self.STALL_GAP_X * tick_s)
+        if stall:
+            self.stats.stall_late += 1
+        pair_start = bool(self.PAIR_START and ((forced and forced[-1] != st.direction)
+                                               or (self.PAIR_LANDED_V1913 and not forced
+                                                   and self._k1_landed == st.tick_index)))
+        kw = dict(obstacles=st.obstacles, food=foods, items=items, level=st.level,
+                  grow=grow, wrap=wrap, tick_s=tick_s, life=life, min_gap=self.DIRECT_MIN_GAP,
+                  soft_walls=shield_left > tick_s, clock_left=clk, skip_kinds=skip,
+                  survive=survive, pair_start=pair_start,
+                  boost=boost, careful=careful, take_freeze=take_freeze, playon=playon, late_safe=stall,
+                  food_first=food_first)
         t0 = time.perf_counter()
-        p = fs.plan(COLS, ROWS, body, heading, obstacles=st.obstacles, food=foods, items=items, level=st.level,
-                    grow=grow, wrap=wrap, tick_s=tick_s, life=life, min_gap=self.DIRECT_MIN_GAP,
-                    soft_walls=shield_left > tick_s, clock_left=clk, skip_kinds=skip,
-                    survive=survive, pair_start=bool(self.PAIR_START and forced and forced[-1] != st.direction),
-                    boost=boost, careful=careful)
+        p = fs.plan(COLS, ROWS, body, heading, **kw)
+        if self.LOOP_BREAK_V1913 and p.targets and body:
+            mark = (st.round_no, st.level, st.total_score)
+            if mark != self._loop_mark:
+                self._loop_mark, self._loop_seen = mark, {}
+            here = (st.round_no, st.level, tuple(st.snake[0]) if st.snake else None)
+            if here != self._loop_head:
+                self._loop_head = here
+                self._loop_moves += 1
+            key = (tuple(body[0]), heading, tuple(p.targets[0]))
+            at = self._loop_seen.get(key)
+            if at is not None and self._loop_moves - at >= self.LOOP_MIN_MOVES:
+                was = fs.FREE_PAIR_TP
+                fs._set_free_pair(False)
+                try:
+                    p2 = fs.plan(COLS, ROWS, body, heading, **kw)
+                finally:
+                    fs._set_free_pair(was)
+                if p2.direction is not None and p2.mode == "route" and p2.safe:
+                    p = p2
+                    p.reason = "loop break (no turn pairs): " + p.reason
+                    self.stats.loop_breaks += 1
+                    self._note(now, "loop_break", head=list(body[0]), heading=heading, target=list(key[2]),
+                               level=st.level)
+                self._loop_seen = {}
+            elif at is None:
+                self._loop_seen[key] = self._loop_moves
         self.stats.plan_ms.append((time.perf_counter() - t0) * 1000.0)
+        if food_first and len(p.kinds) > 1 and p.kinds[0] == "food":
+            self.stats.food_first += 1
+        if take_freeze and p.kinds and p.kinds[-1] == "freeze":
+            self.stats.freeze_targets += 1
         del self.stats.plan_ms[:-256]
         d = p.direction
         last = forced[-1] if forced else st.direction
+        prev, self._prev_plan = self._prev_plan, ((p.targets[0] if p.targets else None), len(p.path))
         if d is None:
             return DirectDecision(None, "no legal move: " + p.reason, p, forced, st.tick_index)
         if d == last:
+            if (prev is not None and p.targets and prev[0] is not None and prev[0] in edibles
+                    and (prev[0] != p.targets[0] or len(p.path) >= prev[1] + 1)):
+                # v19.13: a keyless step whose plan changed target or got 2+ moves longer (expected: one shorter)
+                self._note(now, "straight_replan", head=list(body[0]), heading=heading, moves=len(p.path),
+                           before=prev[1], target=list(p.targets[0]), same_target=prev[0] == p.targets[0],
+                           why=p.reason[:80])
             return DirectDecision(None, "straight on: " + p.reason, p, forced, st.tick_index)
         if d == OPP.get(last):
             return DirectDecision(None, "reversal (the client drops it)", p, forced, st.tick_index)
         if len(self.queue) >= self.MAX_QUEUE:
             return DirectDecision(None, "client queue full", p, forced, st.tick_index)
         if self.LANDING_CHECK_V1912:
+            kept = self.stats.landing_kept
             chk = self._landing_check(d, shield_left > tick_s, now)
             if chk is not None:
+                self._note(now, "landing_veto", turn=d, head=list(body[0]), heading=heading, key=chk[0],
+                           why=chk[1].split(";")[-1].strip(" ·"))
                 return DirectDecision(chk[0], chk[1] + p.reason, p, forced, st.tick_index)
+            if self.stats.landing_kept > kept:
+                self._note(now, "landing_veto", turn=d, head=list(body[0]), heading=heading, key=d,
+                           why="every move fatal on time: the planned turn kept")
         return DirectDecision(d, p.reason, p, forced, st.tick_index)
+
+    def _note(self, at, kind, **fields):
+        """v19.13 NOTES_V1913: a note the runner writes into the recording."""
+        if not self.NOTES_V1913:
+            return
+        self.notes.append((at, kind, fields))
+        del self.notes[:-64]
+        self.note_count += 1
+
+    def _take_freeze(self, body, heading, grow, items, life, tick_s, survive, now) -> bool:
+        """v19.13 FREEZE_TAKE_V1913: is the snowflake on the board a target for this plan?"""
+        st = self.state
+        if not self.FREEZE_TAKE_V1913 or survive or st.t1 is not None or st.t1_spawn is not None:
+            return False
+        if st.triples_eaten or not body:
+            return False
+        cell = next((c for c, k in items.items() if k == "freeze"), None)
+        if cell is None:
+            return False
+        left = life.get(cell)
+        if left is None:
+            return False
+        r = fs.leg(fs.Board(COLS, ROWS, st.obstacles), tuple(body), grow, heading, fs.start_gap(tuple(body), heading),
+                   cell)
+        if r is None:
+            return False
+        need = len(r[0]) * max(tick_s, 0.05) + self.FREEZE_S + self.FREEZE_TAKE_MARGIN_S
+        clk = st.clock_left(now)
+        if clk is not None and clk < need + 2.0:
+            return False
+        return need < left
 
     # -- v19.12 landing check ------------------------------------------------------------------------------------
     def _on_time_walk(self, now: float):

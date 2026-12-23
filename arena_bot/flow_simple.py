@@ -138,6 +138,9 @@ END_MEAL_SLOT_MARGIN_S = 0.3    # an item whose life ends within this of the mea
 # window is a median 5.5 s instead of 8.0 s. The controller also drops the level clock once the round's 10 triples are
 # spent (RoundScore196.t10()): no triple can be wiped then, and a wiped extra is worth nothing after T10.
 END_MEAL_TIGHT_V1912 = True
+# v19.13 (guard check): the tight *window* alone. Off -> the 8 s v19.11 guard before T10, while the T10
+# part of END_MEAL_TIGHT_V1912 (no guard at all once the round's 10 triples are eaten) stays.
+END_MEAL_TIGHT_WINDOW_V1913 = True
 END_MEAL_TIGHT_MARGIN_S = 1.5
 END_MEAL_TIGHT_MIN_TICK_S = 0.15    # the reach is timed at least at L5's normal tick (a lightning boost may end first)
 # Turn pairs: a turn on the cell right after another turn (a 1-wide U-turn
@@ -166,7 +169,7 @@ PAIR_TAIL_TP = False
 ITEM_ALONE_V199 = True
 # v19.9 A2: in T10 survive, scissors (a shorter snake) and the helmet (wrap) stay targets when a tail-safe route takes
 # them (food and score items stay obstacles: survive draws no cards). SURVIVE_LIGHTNING_V199 adds the lightning (the
-# user's "lightning at every level" rule) -- see the v19.9 report for the sim numbers that decide its default.
+# lightning at every level).
 SURVIVE_TAKE_V199 = True
 SURVIVE_LIGHTNING_V199 = True     # ablation 100-149: 48/50 on and off, same scores -> on (user: lightning at every level)
 SURVIVE_KINDS_V199 = frozenset({"triple", "shrink", "shield"})
@@ -228,6 +231,37 @@ LONG_LEN_V1910 = 25
 # CAREFUL_V1910 (plan(careful=True): Controller.CAREFUL_T10_V1910, after the round's 10th triple with PLAY_ON, where a
 # point is worth 1/59049 and only finishing counts): the strict legs everywhere (as boosted) and the survive
 # fallback ranking (v19.9 B5/B7 margin: late-safe, clear ahead, off the edge); targets are unchanged.
+# v19.13 PLAY-ON (plan(playon=True): after the round's 10th triple, collecting as before T10; Script mode
+# DirectFlowController.T10_PLAY_ON, vision Controller.PLAY_ON_V199 with PLAYON_SAFE_V1913). A post-T10 point is worth
+# 1/59049 of a pre-triple one, so these plans only have to look like normal play and keep the round alive:
+# PO_STRICT_V1913: every leg first searches with no turn whose landing one cell LATE is fatal (no server hold there)
+#   and no turn pair; "both" also refuses one cell EARLY (the vision key timing); "" off. With no strict route the
+#   plan is made again with the normal legs (STRICT_RETRY_V1910). Script mode presses a key after the tick it acts
+#   after: it lands on time or late, never early.
+PO_STRICT_V1913 = "late"
+# PO_SLACK_V1913: the route's end check keeps this many ticks of tail slack after the last pickup (normal: SAFE_MARGIN)
+PO_SLACK_V1913 = 2
+# PO_FB_LATE_V1913: the fallback ranks the moves whose one-cell-late copy is safe first (v19.9 B7)
+PO_FB_LATE_V1913 = True
+# PO_APPROACH_V1913: with a target on the board but no safe route to it, the fallback moves toward the target among
+#   the moves that keep the tail path (with SAFE_MARGIN slack), instead of the most tail slack (the tail loops)
+PO_APPROACH_V1913 = True
+_PLAYON = False                     # set by plan(playon=...)
+_STRICT_KIND = "both"               # "late" while a play-on plan uses PO_STRICT_V1913 = "late" (or plan(late_safe))
+LATE_SAFE_V1913 = True              # plan(late_safe=True) is honoured (off: ignored)
+# v19.13 (Script mode, before the round's first triple; DirectFlowController.FREEZE_TAKE_V1913): plan(take_freeze=True)
+# makes the snowflake a target instead of an obstacle when its 5 s freeze costs less clock than leaving it blocks the
+# item slot (items spawn only on an empty board). Only as the last target of an order, and only when the snake can go
+# straight on once after the pickup and still reach its tail (it resumes straight: no key is pressed while frozen).
+_TAKE_FREEZE = False                # set by plan(take_freeze=...)
+# v19.13 FOOD_FIRST_V1913 (the caller passes plan(food_first=True)
+# before the round's first triple): with an item on the board, the order "food, then the item" is also planned and
+# kept only when the walk through the food reaches the item in at most FOOD_FIRST_EXTRA more moves than the walk
+# straight to it. Such an order is shorter than "item, then food", so it wins. The meal draws no card (the item is
+# up): +1 point now. Live: 15 % of pre-T1 cards have the food on a shortest path, the bot ate it first in 33 % of them.
+FOOD_FIRST_V1913 = True
+FOOD_FIRST_EXTRA = 0
+_FOOD_FIRST = False                 # set by plan(food_first=...)
 _BOOST = False                      # set by plan(boost=...) for the duration of one plan call
 _CAREFUL = False                    # set by plan(careful=...)
 _STRICT_LEGS = False                # the strict legs are on for this plan pass (plan: off again when no safe route)
@@ -506,8 +540,9 @@ def leg(board: Board, body: Tuple[Cell, ...], grow: int, heading: Optional[str],
                         ec2 = board.step(ec, d) if ec is not None else None
                         et = ec is None or free.get(ec, 0) > s - 1 or ec2 is None or free.get(ec2, 0) > s
                     wt = (1 if (lt if tie_fix else hold) else 0) + (1 if et else 0)
-                    if strict and (lt or et):
-                        continue                # v19.10 BOOST_STRICT: a turn that must land on its tick
+                    if strict and (lt or (et and _STRICT_KIND != "late")):
+                        continue                # v19.10 BOOST_STRICT: a turn that must land on its tick (v19.13
+                                                # PO_STRICT "late": only a fatal late copy counts)
                 cnt = (pr + 1 if pair else pr, tu + 1 if turn else tu, av + 1 if (nc in avoid and nc != goal) else av,
                        wl + wt)
                 if goals is not None:
@@ -807,7 +842,8 @@ def plan(width: int, height: int, snake, heading: Optional[str], *, gap: Optiona
          life: Optional[Dict[Cell, float]] = None, min_gap: Optional[int] = None,
          soft_walls: bool = False, clock_left: Optional[float] = None, skip_kinds=(),
          survive: bool = False, pair_start: bool = False, boost: bool = False,
-         careful: bool = False) -> SimplePlan:
+         careful: bool = False, take_freeze: bool = False, playon: bool = False,
+         po_strict: Optional[str] = None, food_first: bool = False, late_safe: bool = False) -> SimplePlan:
     """The v19 decision from the planning state (the cell where a key sent now acts). v19.1 ``min_gap``: the moves
     between two turns (None: the module's MIN_TURN_GAP, as set by ``turn_gap``); ``soft_walls``: the helmet may be on
     (walls wrap: a turn at a wall is not a forced turn).
@@ -820,11 +856,22 @@ def plan(width: int, height: int, snake, heading: Optional[str], *, gap: Optiona
 
     FREE_PAIR_TP ``pair_start``: the head's last turn may be the first of a pair (its key is still to be chained);
     False (the controller): a planning state right after a turn starts no pair."""
-    global _BOOST, _CAREFUL, _STRICT_LEGS
-    old_boost, old_careful, old_strict = _BOOST, _CAREFUL, _STRICT_LEGS
-    _BOOST = bool((boost and (BOOST_STRICT_V1910 or BOOST_FB_LATE_V1910)) or careful)
+    global _BOOST, _CAREFUL, _STRICT_LEGS, _TAKE_FREEZE, _PLAYON, _STRICT_KIND, _FOOD_FIRST
+    old_boost, old_careful, old_strict, old_tf = _BOOST, _CAREFUL, _STRICT_LEGS, _TAKE_FREEZE
+    old_po, old_kind, old_ff = _PLAYON, _STRICT_KIND, _FOOD_FIRST
+    _FOOD_FIRST = bool(food_first and FOOD_FIRST_V1913)
+    _TAKE_FREEZE = bool(take_freeze)
+    _PLAYON = bool(playon)
+    kind = PO_STRICT_V1913 if po_strict is None else po_strict      # v19.13: the caller's (vision: "both")
+    po_on = bool(playon and kind)
+    # v19.13 ``late_safe`` (DirectFlowController.STALL_LATE_V1913): this decision's key may act one cell late (a
+    # catch-up tick right after a server stall): the strict legs refuse a turn whose late copy is fatal, and the
+    # fallback ranks late-safe moves first; nothing else of play-on
+    ls = bool(late_safe and LATE_SAFE_V1913)
+    _BOOST = bool((boost and (BOOST_STRICT_V1910 or BOOST_FB_LATE_V1910)) or careful or po_on or ls)
     _CAREFUL = bool(careful)
-    _STRICT_LEGS = bool(BOOST_STRICT_V1910 or (careful and CAREFUL_STRICT_V1910))
+    _STRICT_LEGS = bool(BOOST_STRICT_V1910 or (careful and CAREFUL_STRICT_V1910) or po_on or ls)
+    _STRICT_KIND = "late" if ((po_on and kind == "late") or ls) and not careful and not BOOST_STRICT_V1910 else "both"
     kw = dict(gap=gap, obstacles=obstacles, food=food, items=items, level=level, grow=grow, wrap=wrap, tick_s=tick_s,
               life=life, min_gap=min_gap, soft_walls=soft_walls, clock_left=clock_left, skip_kinds=skip_kinds,
               survive=survive, pair_start=pair_start)
@@ -844,7 +891,8 @@ def plan(width: int, height: int, snake, heading: Optional[str], *, gap: Optiona
                 p = p2
         return p
     finally:
-        _BOOST, _CAREFUL, _STRICT_LEGS = old_boost, old_careful, old_strict
+        _BOOST, _CAREFUL, _STRICT_LEGS, _TAKE_FREEZE = old_boost, old_careful, old_strict, old_tf
+        _PLAYON, _STRICT_KIND, _FOOD_FIRST = old_po, old_kind, old_ff
         if nopair:
             _set_free_pair(True)
 
@@ -955,7 +1003,7 @@ def end_meal_window(board: "Board", cell: Cell, tick_s: Optional[float], memo: O
     """v19.12 (END_MEAL_TIGHT_V1912): the level-end guard window for a meal on ``cell``: the walk to the farthest
     cell (where its card may spawn) plus END_MEAL_TIGHT_MARGIN_S, never longer than end_meal_w()."""
     w = end_meal_w()
-    if not END_MEAL_TIGHT_V1912 or board is None:
+    if not (END_MEAL_TIGHT_V1912 and END_MEAL_TIGHT_WINDOW_V1913) or board is None:
         return w
     cell = tuple(cell)
     far = memo.get(cell) if memo is not None else None
@@ -978,7 +1026,8 @@ def _late_meal(od, mv, edibles, clock_left, tick_s, slot=None, life=None, cells=
     arr = clock_left - len(mv) * tk
     if not (END_MEAL_AFTER_S < arr <= end_meal_w()):
         return False
-    if END_MEAL_TIGHT_V1912 and board is not None and arr > end_meal_window(board, od[-1], tick_s, memo):
+    if (END_MEAL_TIGHT_V1912 and END_MEAL_TIGHT_WINDOW_V1913 and board is not None
+            and arr > end_meal_window(board, od[-1], tick_s, memo)):
         return False                # v19.12: a card drawn now is still reached before the level ends
     if END_MEAL_V196 and slot:
         t_meal = len(mv) * tk
@@ -1005,7 +1054,9 @@ def _plan(width, height, snake, heading, *, gap, obstacles, food, items, level, 
         c = tuple(c)
         if k not in ("unknown", "barrier"):
             slot[c] = k
-        if k in OBSTACLE_KINDS or (k == "speed" and level == LIGHTNING_OBSTACLE_LEVEL and not L5_LIGHTNING_V194):
+        if k == "freeze" and _TAKE_FREEZE and not survive:
+            powerups[c] = k             # v19.13: the snowflake is a target this move (see _TAKE_FREEZE)
+        elif k in OBSTACLE_KINDS or (k == "speed" and level == LIGHTNING_OBSTACLE_LEVEL and not L5_LIGHTNING_V194):
             blocked.add(c)
         elif k in skip_kinds or (survive and k not in _survive_kinds()):
             blocked.add(c)          # v19.6: left on the board (combo skip / T10 survive; v19.9 A2: survive_kinds)
@@ -1044,6 +1095,12 @@ def _plan(width, height, snake, heading, *, gap, obstacles, food, items, level, 
                                             # (v19.9 A1: always, so an item is never dropped for a lone food)
             elif sub:
                 orders.append(sub)
+    ff = bool(_FOOD_FIRST and foods and powerups and not survive)
+    if ff:
+        orders += [(f,) + sub for n in range(1, len(pcells) + 1) for sub in itertools.permutations(pcells, n)
+                   for f in foods]          # v19.13 FOOD_FIRST_V1913 (filtered below)
+    if any(k == "freeze" for k in powerups.values()):
+        orders = [od for od in orders if all(edibles[c] != "freeze" for c in od[:-1])]   # v19.13: the freeze last
     cands = []
     memo = {}
     reach_memo = {}                 # v19.12: food cell -> farthest BFS distance (END_MEAL_TIGHT_V1912)
@@ -1053,6 +1110,10 @@ def _plan(width, height, snake, heading, *, gap, obstacles, food, items, level, 
         if r is None:
             continue
         mv, cl, tu, fb, fg, hits, fh, fgp = r
+        if ff and len(od) > 1 and edibles[od[0]] == "food":
+            base = _route(board, body, grow, heading, gap, od[1:], edibles, food_set, tick_s, life, memo=memo)
+            if base is not None and len(mv) > len(base[0]) + FOOD_FIRST_EXTRA:
+                continue                # the food is not on the way to the item
         if _late_meal(od, mv, edibles, clock_left, tick_s, slot, life, cl, board, reach_memo):
             late_meals += 1
             continue
@@ -1063,7 +1124,7 @@ def _plan(width, height, snake, heading, *, gap, obstacles, food, items, level, 
     checked = 0
     for key, od, mv, cl, tu, fb, fg, fh, fgp in cands:
         checked += 1
-        if is_safe(board, fb, fg + (SAFE_MARGIN if SELFTRAP_V196 else 0) + _long_extra(fb, fg), fh, fgp):
+        if _end_ok(board, od, edibles, fb, fg, fh, fgp):
             return _done(SimplePlan(mv[0], cl, od, tuple(edibles[c] for c in od), "route",
                                     _why(od, edibles, mv, tu), tu, True), t0)
     # the shortest plans are not tail-safe: the same orders with another first move (next-shortest)
@@ -1086,7 +1147,7 @@ def _plan(width, height, snake, heading, *, gap, obstacles, food, items, level, 
                 alts.append(((-len(od), npow, len(mv2), tu2, hits2), od, mv2, cl2, tu2, fb2, fg2, fh2, fgp2))
         alts.sort(key=lambda x: x[0])
         for key, od, mv, cl, tu, fb, fg, fh, fgp in alts:
-            if is_safe(board, fb, fg + (SAFE_MARGIN if SELFTRAP_V196 else 0) + _long_extra(fb, fg), fh, fgp):
+            if _end_ok(board, od, edibles, fb, fg, fh, fgp):
                 return _done(SimplePlan(mv[0], cl, od, tuple(edibles[c] for c in od), "route",
                                         _why(od, edibles, mv, tu) + " (next-shortest safe)", tu, True), t0)
     if late_meals and not cands:
@@ -1104,6 +1165,24 @@ def _plan(width, height, snake, heading, *, gap, obstacles, food, items, level, 
     if survive:
         p.reason = "T10 survive (v19.6): " + p.reason
     return _done(p, t0)
+
+
+def _end_ok(board: Board, od, edibles, fb, fg, fh, fgp) -> bool:
+    """A route's end check: is_safe after the last pickup (SAFE_MARGIN, LONG_MARGIN_V1910). v19.13: a route that ends
+    on a snowflake (_TAKE_FREEZE) also needs the straight move after the freeze (no key is pressed while frozen) and
+    the tail path from there."""
+    m = SAFE_MARGIN if SELFTRAP_V196 else 0
+    if _PLAYON and PO_SLACK_V1913 > m:
+        m = PO_SLACK_V1913              # v19.13 play-on: more tail slack after the last pickup
+    if not is_safe(board, fb, fg + m + _long_extra(fb, fg), fh, fgp):
+        return False
+    if od and edibles.get(od[-1]) == "freeze" and fh is not None:
+        sim = simulate(board, fb, fg, [fh], {})
+        if sim is None:
+            return False
+        b2, g2, _ = sim
+        return is_safe(board, b2, g2 + (SAFE_MARGIN if SELFTRAP_V196 else 0), fh, _gap_after(fgp, fh, fh))
+    return True
 
 
 def _long_extra(body, grow) -> int:
@@ -1385,6 +1464,7 @@ def _fallback_v196(board: Board, body, grow, heading, gap, edibles, why="", marg
                 return SimplePlan(heading, [b[0]] + list(tp[1]), (), (), "tail",
                                   f"{why}: follow the tail (straight)", 0, True)
     sb0, sg0 = shorter(body, grow)
+    approach = bool(_PLAYON and PO_APPROACH_V1913 and not no_target and edibles)
     rows = []
     for d in ORDER:
         if heading is not None and d == OPP[heading]:
@@ -1400,8 +1480,10 @@ def _fallback_v196(board: Board, body, grow, heading, gap, edibles, why="", marg
                  sendable=_sendable(board, body, grow, heading, gap, d), slack=-1, tp=None, ch=None, tail=False,
                  n=0, surv=0, walk=None, cap=len(b) + g + 1, slack_s=-1, tp_s=None, surv_s=0, walk_s=None, cap_s=1)
         r["clear"], r["ring"] = 0, 0
-        r["late"] = (not ((margin and SURVIVE_LATE_V199) or (_BOOST and (BOOST_FB_LATE_V1910 or (_CAREFUL and CAREFUL_LATE_V1910))))
+        r["late"] = (not ((margin and SURVIVE_LATE_V199) or (_BOOST and (BOOST_FB_LATE_V1910 or (_CAREFUL and CAREFUL_LATE_V1910)))
+                          or (_PLAYON and PO_FB_LATE_V1913))
                      or _late_ok(board, body, grow, heading, d))
+        r["near"] = 0
         if margin:
             r["clear"] = min(SURVIVE_CLEAR_V199, _clear_ahead(board, b, g, d, SURVIVE_CLEAR_V199))
             r["ring"] = min(SURVIVE_RING_V199, _ring(board, b[0]))
@@ -1410,6 +1492,11 @@ def _fallback_v196(board: Board, body, grow, heading, gap, edibles, why="", marg
             r["ch"] = chase(board, b, g, d, r["g2"])
             r["tail"], r["n"], _ = room(board, b, g, d, r["g2"])
             r["bs"], r["gs"] = shorter(b, g)
+            if approach and r["slack"] >= SAFE_MARGIN:
+                # v19.13 PO_APPROACH: the legal path length from here to the nearest target (fewer is better)
+                tg = frozenset(c for c in edibles if c != b[0])
+                lg = leg(board, b, g, d, r["g2"], tg, prev_cell=b[1] if len(b) > 1 else None) if tg else None
+                r["near"] = -(len(lg[0]) + 1) if lg is not None else -999
         else:
             r["bs"], r["gs"] = b, g
         rows.append(r)
@@ -1440,7 +1527,7 @@ def _fallback_v196(board: Board, body, grow, heading, gap, edibles, why="", marg
         opt = r["surv_s"] >= r["cap_s"]
         return (r["sendable"], sl >= 0 and r["late"], sl >= SAFE_MARGIN, sl >= 0,    # v19.9 B7 (True off)
                 r["clear"], r["ring"],                                                  # v19.9 B5 (0, 0 off)
-                bool(no_target and r["straight"] and sl >= 0), sl,
+                bool(no_target and r["straight"] and sl >= 0), r["near"], sl,          # v19.13 PO_APPROACH
                 r["surv"] >= r["cap"], opt, r["slack_s"], bool(opt and r["straight"]), r["surv"], r["surv_s"],
                 r["n"] if no_target else 0, ch is not None, -(len(ch[0]) if ch is not None else 0), r["tail"], r["n"],
                 _hug(board, r["b"][1:], r["b"][0]), r["straight"])
@@ -1454,6 +1541,8 @@ def _fallback_v196(board: Board, body, grow, heading, gap, edibles, why="", marg
             txt = "follow the tail (straight)"
         elif no_target:
             txt = f"follow the tail, more room ({n} cells, slack {sl})"
+        elif approach and best["near"] > -999 and sl >= SAFE_MARGIN:
+            txt = f"toward the target, tail kept ({-best['near']} moves to it, slack {sl})"
         elif ch is not None:
             txt = f"chase the tail ({len(ch[0]) + 1} moves, slack {sl})"
         else:

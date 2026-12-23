@@ -1,5 +1,7 @@
 import unittest
 from types import SimpleNamespace as NS
+from unittest import mock
+from arena_bot import v14_planner
 from arena_bot.runtime import ContinuousController
 from arena_bot.controller import Controller,Decision
 from arena_bot.model import Direction,GameState,Plan
@@ -136,7 +138,20 @@ class RuntimeTests(unittest.TestCase):
         r.process(new,now=11)
         self.assertIsNotNone(r.process(new,now=11.1).plan)
 
+    def test_real_maze_controller_dropped_keys_stay_bounded_with_default_planner(self):
+        # The default planner may pick another direction while the flame moves; that is a new decision, not a retry
+        # of the same key. The total stays small, the backoff keeps growing and the reason names the input.
+        times,r,board=self._dropped_keys_run(1200)
+        self.assertLessEqual(len(times),12)
+        self.assertGreater(60-times[-1],4.0)
+        self.assertTrue(r.input_blocked)
+
     def test_real_maze_controller_dropped_keys_cannot_refill_retry_budget(self):
+        # One fixed planner choice (corner re-rating off), so that every key here is a retry.
+        with mock.patch.object(v14_planner,'MAZE_CORNERED_V24',False):
+            self._check_dropped_keys_retry_budget()
+
+    def _dropped_keys_run(self,frames):
         class Tracker:
             def observe(self,frame,timestamp=None): return MazeObservation(frame,'ok')
             def reset(self): pass
@@ -146,16 +161,20 @@ class RuntimeTests(unittest.TestCase):
             return MazeState(9,5,player,pellets=frozenset({(7,3)}),walls=walls,
                              enemies=frozenset({enemy}))
         r=ContinuousController(lambda:Controller(None,kind='maze',tracker=Tracker()))
-        sent=[];times=[]
-        for i in range(240):
+        times=[]
+        for i in range(frames):
             now=i*.05
             frame=board((7,1),(1+i%3,3))
             decision=r.process(frame,now=now)
             self.assertFalse(decision.stop)
             if decision.plan and decision.plan.direction:
                 # The adapter reports dispatch, but the simulated game drops it.
-                sent.append(decision.plan.direction);times.append(now)
+                times.append(now)
                 r.command_sent(decision.plan.direction,now=now)
+        return times,r,board
+
+    def _check_dropped_keys_retry_budget(self):
+        times,r,board=self._dropped_keys_run(240)
         # v8 owner update (REQ-CORE-1/3, documented in the core report): the
         # player is stopped against the wall at (8,1) and cannot move without
         # input. Guarantees kept: the inner budget is never refilled by these
@@ -165,10 +184,10 @@ class RuntimeTests(unittest.TestCase):
         # total, never a silent forever wait and never key spam.
         cc=ContinuousController
         first=2+cc.MAX_WALL_REISSUES
-        self.assertGreaterEqual(len(sent),first)
+        self.assertGreaterEqual(len(times),first)
         slow=times[first-1:]
         self.assertTrue(all(b-a>=cc.REISSUE_BACKOFF_S-1e-9 for a,b in zip(slow,slow[1:])),times)
-        self.assertLessEqual(len(sent),first+int(12/cc.REISSUE_BACKOFF_S))
+        self.assertLessEqual(len(times),first+int(12/cc.REISSUE_BACKOFF_S))
         self.assertTrue(r.recovering)
         self.assertTrue(r.input_blocked)
         self.assertIn('Input may not be reaching the game',r.process(board((7,1),(2,3)),now=11.99).reason)

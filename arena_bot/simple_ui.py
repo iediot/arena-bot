@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (QBoxLayout, QCheckBox, QHBoxLayout, QLabel, QPush
                                QScrollArea, QSizePolicy, QSplitter, QWidget)
 
 from .app import ROOT, MainWindow
-from .appinfo import (APP_NAME, APP_VERSION, GAME_LABELS, MAZE_PLANNER_TAG, SNAKE_PLANNER_TAG, SOURCE_LABELS,
+from .appinfo import (APP_NAME, APP_VERSION, GAME_LABELS, MAZE_PLANNER_TAG, SCRIPT_GAMES, SNAKE_PLANNER_TAG,
+                      SOURCE_LABELS,
                       remember_auto, remember_game, remember_source, remembered_auto, remembered_game,
                       remembered_source, remembered_transport, script_supported, version_line)
 from .instance_lock import InstanceLock
@@ -211,7 +212,8 @@ class SimpleWindow(MainWindow):
             b.setCheckable(True)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.setAccessibleName(f'Source: {label}')
-            b.setToolTip('Vision: reads the screen. Script: reads the game\'s own messages (Snake; setup in '
+            b.setToolTip('Vision: reads the screen. Script: reads the game\'s own messages (Snake and Maze, '
+                         'chosen per game; Maze falls back to vision if the feed drops; setup in '
                          'arena_bot/direct/README.md)')
             b.setStyleSheet(self.TOGGLE_STYLE.format())
             b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -289,14 +291,14 @@ class SimpleWindow(MainWindow):
             b.blockSignals(False)
 
     def choose_source(self, source):
-        """direct-v1: Vision | Script while Stopped; remembered. Script mode plays Snake (Maze stays on vision)."""
+        """Vision | Script while Stopped; remembered per game."""
         if source == 'script' and not script_supported():
             source = 'vision'
         if self.running or source not in SOURCE_LABELS:
             self._sync_toggle()
             return
         self.source = source
-        remember_source(source)
+        remember_source(source, game=self.kind())
         self._sync_toggle()
         self.refresh_title()
 
@@ -320,6 +322,9 @@ class SimpleWindow(MainWindow):
                 self.variant.setCurrentIndex(0 if game == 'flow' else 1)
             self.apply_preset()
         remember_game(game)
+        # maze-script: the toggle shows (and the run uses) this game's own Vision | Script choice
+        self.source = remembered_source(game=game)
+        self._sync_toggle()
 
     def worker_options(self):
         return {'auto': self.auto_mode and self.mode.currentIndex() != LOCAL,
@@ -442,7 +447,7 @@ class SimpleWindow(MainWindow):
 
     # ------------------------------------------------------------ title cue
     def title_base(self):
-        src = ' · Script' if self.source == 'script' and self.kind() == 'flow' else ''
+        src = ' · Script' if self.source == 'script' and self.kind() in SCRIPT_GAMES else ''
         if self.auto_mode:
             return f"{APP_NAME} — Auto ({GAME_LABELS[self.kind()]}){src}"
         return f"{APP_NAME} — {GAME_LABELS[self.kind()]}{src}"
@@ -588,7 +593,7 @@ def main():
     else:
         window.load_game(remembered_game(), force=True)
         window.choose_game('auto' if remembered_auto() else remembered_game())
-    window.choose_source(args.source or remembered_source())
+    window.choose_source(args.source or remembered_source(game=window.kind()))
     app.aboutToQuit.connect(window.shutdown)
     window.show()
     return app.exec()

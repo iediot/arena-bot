@@ -21,6 +21,9 @@ from arena_bot.model import Direction
 from arena_bot.v14_planner import _DIDX, V14Config, V14MazePlanner
 
 
+from tests.v23_off import setUpModule, tearDownModule  # noqa: E402,F401  (v23 has its own tests)
+
+
 class SwitchSet(unittest.TestCase):
     def test_vision(self):
         self.assertFalse(IQOSMazeTracker.EDGE_BANNER)
@@ -44,9 +47,9 @@ class SwitchSet(unittest.TestCase):
 
     def test_tag(self):
         from arena_bot import appinfo
-        self.assertEqual(appinfo.MAZE_PLANNER_TAG, "v16.12+")
-        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.12")    # v19.12 tree + maze v17 (was v19.11, v19.10, v19.9, v19.8, v19.7, v19.6, v19.5)
-        self.assertIn("maze planner v16.12+", appinfo.version_line())
+        self.assertEqual(appinfo.MAZE_PLANNER_TAG, "v24")    # maze v19 (was v18, v16.12+)
+        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.13")    # v19.13 tree, maze v16.12+ (was v19.12, v19.11, v19.10, v19.9, v19.8, v19.7, v19.6, v19.5)
+        self.assertIn("maze planner v24", appinfo.version_line())
 
 
 # ------------------------------------------------------------------ A: icon blink read as a wall
@@ -165,7 +168,21 @@ def _cfg(**kw):
     return cfg
 
 
-def _jig_run(lock_s):
+def _jig_run(lock_s, v21=False):
+    """v21: the calm-movement switches (MAZE_CALM_REV_V21, E4, E5) are off here unless v21=True, so the v19.5m3 lock
+    is tested on its own"""
+    import arena_bot.v14_planner as VP
+    old = {k: getattr(VP, k) for k in ("MAZE_CALM_REV_V21", "MAZE_JIGGLE_CALM_V19", "MAZE_S1_HYST_V19")}
+    for k in old:
+        setattr(VP, k, v21)
+    try:
+        return _jig_run0(lock_s)
+    finally:
+        for k, v in old.items():
+            setattr(VP, k, v)
+
+
+def _jig_run0(lock_s):
     V14MazePlanner._BOARD_CLOCK.clear()
     pl = V14MazePlanner(v14=_cfg(jiggle_lock_s=lock_s))
     pl.lives_hint = 3
@@ -188,6 +205,13 @@ class AntiJiggle(unittest.TestCase):
         # every decision is the reversal: from (7,1) back down to (7,2), from (7,3) back up to (7,2)
         self.assertTrue(all(step == (7, 2) for _up, step, _c in out), out)
         self.assertNotIn("jiggle_lock", pl.v14stats)
+
+    def test_v21_no_jiggle_even_without_the_lock(self):
+        # v21 (default): the turn-back at the corner is a reversal, calm needs rev_calm: at most the first decision
+        # turns back, the rest go on
+        pl, out = _jig_run(0.0, v21=True)
+        self.assertEqual(pl.v14stats["errors"], 0)
+        self.assertLessEqual(sum(1 for _up, step, _c in out if step == (7, 2)), 1, out)
 
     def test_lock_refuses_the_second_reversal_within_a_second(self):
         pl, out = _jig_run(1.0)

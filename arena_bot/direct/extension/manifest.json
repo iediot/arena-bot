@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Arena Bot direct read",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Copies the IQOS CLUB Arena game socket's messages to Arena Bot on this Mac (127.0.0.1). Read-only.",
   "minimum_chrome_version": "111",
   "permissions": ["alarms"],

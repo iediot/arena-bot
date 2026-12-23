@@ -170,6 +170,8 @@ class Controller:
         self._chain_plan=None       # bend chain info of the decision just returned
         self._presend_snap=None     # _presend before this frame's decision (command_deferred restores it)
         self._ignore_pending=False  # forecast as if no key were in flight (pre-send review only)
+        self._fh_ghosts=[]          # v19b FLAME_HOLD_V19B: flames kept under the label / popup
+        self._fh_prev=None
 
     def _player_moved(self,state,now):
         self.retry_budget=self.MAZE_RETRIES
@@ -193,12 +195,16 @@ class Controller:
                     getattr(direction,'value',direction),getattr(direction,'value',None))))
             except Exception:
                 pass
+        if self.kind=='maze' and self.script_pilot is not None:
+            self.last_sent=direction        # v22: the pilot tracks the key the server holds (MazeScriptSession)
+            return
         if self.kind=='maze' and self.state is not None:
             if self._retry_planned:
                 self.retry_budget-=1
                 self._retry_planned=False
             self.last_sent=direction
             self._sent_dir,self._sent_time,self._sent_cell=direction,now,self.state.player
+            self._motion_hint(direction,now)
         b=self._bend
         t=self.timing
         rep,self._presend_repeat=getattr(self,'_presend_repeat',False),False
@@ -335,6 +341,9 @@ class Controller:
     # v14: 'v14' = time-indexed safe-path search (arena_bot/v14_planner.py) on the v11 belief facade; default ON
     # in this tree. 'junction' (v11/v12) stays selectable.
     MAZE_PLANNER='v14'
+
+    # maze v22: Script mode's exact pilot (direct/maze_exact.ScriptPilot), set by MazeScriptSession; None = vision path
+    script_pilot=None
 
     def _ensure_maze_planner(self):
         if self.maze_planner is None:
@@ -679,6 +688,10 @@ class Controller:
             return Decision(None,observation.reason,stop=True)
         self.uncertain_since=None
         self._v192_loss_t=None
+        self._blind_frame=bool(self.kind=='maze' and self.BLIND_V19B
+                               and getattr(self.tracker,'last_player_estimated',False) is True)
+        if self._blind_frame:
+            self.blind_frames=getattr(self,'blind_frames',0)+1
         if (self.FLOW_GAME_BOARD is not None and self._flow_v2() and state.width and state.height
                 and (state.width,state.height)!=self.FLOW_GAME_BOARD):
             # v17: the IQOS CLUB intro preview (21x13/15/17, its corner ornaments read as +50 items) and the
@@ -758,6 +771,8 @@ class Controller:
                     pass
             from .maze_motion import without_edible
             state=without_edible(state)
+            if self.FLAME_HOLD_V19B:
+                state=self._flame_hold(state,now)
             self.state=state
             prev_obs=getattr(self,'_last_obs',None)
             self._last_obs=(state.player,now)
@@ -766,6 +781,8 @@ class Controller:
             self._plan_landing=None
         if maze:
             self._speed_sync(now)
+            if self.script_pilot is not None:
+                return self.script_pilot.decide(self,state)     # v22: exact Script-mode steering (direct/maze_exact.py)
         flow_v2=self._flow_v2()
         self._flow_pg_old=None
         if flow_v2:
@@ -826,7 +843,14 @@ class Controller:
                 self._v198_pf_observe(state,now)
             self._flow_after_observe(state,pend0)
         elif self.timing is not None:
-            self.timing.observe(state,now)
+            blind=maze and getattr(self,'_blind_frame',False)
+            if blind:
+                self.timing.no_learn=True       # v19b BLIND_V19B: an estimated player teaches no tick / latency
+            try:
+                self.timing.observe(state,now)
+            finally:
+                if blind:
+                    self.timing.no_learn=False
         if maze:
             self._learn_tick(state)
             self._planner_tick_sync()
@@ -4172,15 +4196,19 @@ class Controller:
         # v19.10 (flow_simple.BOOST_STRICT_V1910 / BOOST_FB_LATE_V1910): the lightning is on
         boost=bool((fs.BOOST_STRICT_V1910 or fs.BOOST_FB_LATE_V1910) and self._flow_speed_active(now))
         careful=bool(self.CAREFUL_T10_V1910 and self.PLAY_ON_V199 and not surv and self._v1910_t10())
+        # v19.13: the post-T10 play-on plans (flow_simple plan(playon=True)); inert while PLAY_ON_V199 is off
+        playon=bool(self.PLAYON_SAFE_V1913 and self.PLAY_ON_V199 and not surv and self._v1910_t10())
+        ffirst=bool(self.FOOD_FIRST_V1913 and not surv and self._v1913_pre_t1())
         ck=(fb,fhd,fgap,pgrow,frozenset(its.items()),frozenset(foods),base_obs,level,wrap,soft,
-            None if clk is None else round(clk,1),skip,surv,boost,careful)
+            None if clk is None else round(clk,1),skip,surv,boost,careful,playon,ffirst)
         cache=self._v19_cache
         if cache is not None and cache[0]==ck:
             p=cache[1]
         else:
             p=fs.plan(w,hgt,fb,fhd,gap=fgap,obstacles=base_obs,food=foods,items=its,level=level,grow=pgrow,
                       wrap=wrap,tick_s=tick,life={c:v for c,v in life.items() if v is not None},soft_walls=soft,
-                      clock_left=clk,skip_kinds=skip,survive=surv,boost=boost,careful=careful)
+                      clock_left=clk,skip_kinds=skip,survive=surv,boost=boost,careful=careful,playon=playon,
+                      po_strict=self.PLAYON_STRICT_V1913,food_first=ffirst)
             if skip and any(k in skip for k in its.values()):
                 if getattr(p,'forced_skip',False):
                     self.flow_v196_forced_x10=getattr(self,'flow_v196_forced_x10',0)+1
@@ -4376,7 +4404,7 @@ class Controller:
     # changes, recoveries; a new round builds a new planner), else on the controller.
     COMBO50_V196=True
     T10_SURVIVE_V196=True
-    # v19.9 D1 PLAY_ON_V199 (user, 2026-12-17: "it should js play better not safer"): no T10 survive mode. After the
+    # v19.9 D1 PLAY_ON_V199 (2026-12-17): no T10 survive mode. After the
     # 10th triple the planner keeps taking every item and food on the shortest clean route (lightning included); the
     # safety left is the planner's own: the tail (or the room) still reachable after each meal, the late/early landing
     # checks, and the tail chase only while no safe target exists. The level-end no-meal guard and the extra10 combo
@@ -4391,6 +4419,11 @@ class Controller:
     # v19.10 PLAYON_MAXLEN_V1910 (with PLAY_ON_V199; 0 = off): after T10 the food is a target only while the snake is
     # shorter than this (T10 survive above it, back to food V1910_MAXLEN_HYST cells shorter).
     PLAYON_MAXLEN_V1910=30        # sim E7: cap 30 best (25: 39, 40: 39, 30: 40 of 50 freeze model); inert while PLAY_ON is off
+    # v19.13 PLAYON_SAFE_V1913 (with PLAY_ON_V199): after T10 the plans are flow_simple play-on plans (plan(playon=True),
+    # see PO_STRICT_V1913 / PO_SLACK_V1913 / PO_FB_LATE_V1913 / PO_APPROACH_V1913); inert while PLAY_ON_V199 is off
+    PLAYON_SAFE_V1913=True
+    FOOD_FIRST_V1913=True         # v19.13: before T1, "food, then the item" when the food is on the way (flow_simple)
+    PLAYON_STRICT_V1913='both'    # vision keys land early or late: the strict legs refuse both copies ('' = none)
     V1910_MAXLEN_HYST=3
     # POSTMEAL_MARGIN_V196: plans within V196_MEAL_MARGIN_TICKS ticks
     # of a meal (the food set changed) count one more cell of growth (see _flow_simple_decide_v19).
@@ -4473,7 +4506,7 @@ class Controller:
         except Exception:
             self.flow_v196_errors=getattr(self,'flow_v196_errors',0)+1
 
-    # v19.10 RESTART_GATE_V1910 (user: "end the run quicker" when the
+    # v19.10 RESTART_GATE_V1910 (end the run quicker when the
     # score is low at the first triple): flow_combo.RoundScore196.restart_verdict at flow_combo.RESTART_THR_V1910 (the
     # one threshold: 300 default, 500 best-single-game board, 150 summed board). "abandon": steer into the nearest
     # wall, bar or body cell (the server holds a fatal move <= 0.3 s, then the round ends) and let the normal death ->
@@ -4619,10 +4652,11 @@ class Controller:
         return thr
 
     @staticmethod
-    def _v1910_crash_dir(w,hgt,body,gd,obst,soft):
+    def _v1910_crash_dir(w,hgt,body,gd,obst,soft,avoid=()):
         """v19.10: the move that reaches a fatal cell (wall unless ``soft``, bar, body still there) soonest: straight
         on (no key) or a turn (counted from the worse of its on-time and one-cell-late landings, +1). Returns
-        (direction or None, moves, cells)."""
+        (direction or None, moves, cells). v19.13 ``avoid``: cells the way there must not cross (Script mode: the
+        triple that decided the abandon at its spawn is left on the board); a way through one is not a candidate."""
         D={'u':(0,-1),'r':(1,0),'d':(0,1),'l':(-1,0)}
         O={'u':'d','d':'u','l':'r','r':'l'}
         n=len(body)
@@ -4643,6 +4677,8 @@ class Controller:
                 c=step(c,d)
                 if fatal(c,k):
                     return k,cells
+                if c in avoid:
+                    return None,cells
                 cells.append(c)
             return None,cells
 
@@ -4665,6 +4701,14 @@ class Controller:
             if best[1] is None or k_on+1<best[1]:
                 best=(d,k_on+1,cells)
         return best
+
+    def _v1913_pre_t1(self):
+        """v19.13 FOOD_FIRST_V1913: the round's first triple is not eaten yet (RoundScore196)."""
+        try:
+            rs=self._v196_round()
+            return bool(rs is not None and rs.t1 is None and rs.triples_eaten==0)
+        except Exception:
+            return False
 
     def _v1910_t10(self):
         """v19.10: the round's 10th triple is in (RoundScore196.t10)."""
@@ -6518,6 +6562,30 @@ class Controller:
     BEND_CHAIN=True             # kill switch
     CHAIN_REQUIRE_ACK=True      # v19.5m3: on (v16.12; m2 live: 1/1 speed chain stalled). kill switch: no chain key before K1 can have acted (unless K1 visibly acted)
     STUCK_WATCHDOG=True         # v19.5m3: on (v16.12; m2 live: 3 frozen stops in 2.1 min). kill switch: parked + unacknowledged key -> resend, then next-best legal direction
+    # v19b FAST_RETRY_V19B (39 of 46 visible wall stops had no key
+    # for 0.3 s; the dropped-key bound max(delay, samples) + tick + 50 ms is ~0.55 s after the send): the FIRST retry
+    # at a cell (retry budget left) of a pending key that is legal here, while the player is visibly stopped at a
+    # wall, comes once the player has stood there one tick + FAST_RETRY_MARGIN_S and the key is at least
+    # delay_ms + FAST_RETRY_MARGIN_S old (a visible turn is due by then). The retry is the SAME direction (no double
+    # turn: if the first copy acts, the second is a no-op on the new heading); one per cell (retry budget), and the
+    # watchdog's next-best guess keeps the full bound. Not while the player is a blind estimate (BLIND_V19B).
+    FAST_RETRY_V19B=True
+    FAST_RETRY_MARGIN_S=0.05
+    # v19b BLIND_V19B (with iqos_maze BLIND_DR_V19B): every key sent tells the recogniser (set_motion_hint) when it can
+    # act and the measured cell time, so a player hidden under the effect label / score popup is dead-reckoned with
+    # it. While this frame's player is that estimate: no timing samples are learned from it (MazeInputTiming.no_learn),
+    # no fast retry and no watchdog "next-best legal" guess (live: 27 of 27 watchdog guesses came while blind there);
+    # the planner plans and sends the turn from the estimate. HINT_ACT: the key's visible step comes from
+    # send + delay_ms - HINT_ACT_TICKS * tick (offline fit on a live capture).
+    BLIND_V19B=True
+    HINT_ACT_TICKS=0.5
+    # v19b FLAME_HOLD_V19B (16:02 game, L3 +4.5 s death: a flame walked under the "+250" popup, vision dropped it and
+    # the bot ran into it): a lethal flame that vanishes on or next to the label / popup cells stays a lethal enemy at
+    # its extrapolated cell (straight on along its heading, one cell per FLAME_CELL_TICKS ticks, never out of the
+    # covered cells, stopping at walls) for FLAME_HOLD_S, unless a flame is seen within 2 cells of it again.
+    FLAME_HOLD_V19B=True
+    FLAME_HOLD_S=1.0
+    FLAME_CELL_TICKS=1.1
     CHAIN_MAX_TICK_MS=110.0
     CHAIN_MIN_GAP_S=0.07
     CHAIN_MAX_CELLS=3
@@ -7115,8 +7183,108 @@ class Controller:
         hi=max(t.delay_ms,max(samples))
         bound=(hi+tick)/1000.0+0.05
         if now-sent<=bound:
-            return False
+            if not self._fast_lost(now,sent,tick,follow):
+                return False
+            if getattr(self,'_fast_sent',None)!=sent:
+                self._fast_sent=sent
+                self.fast_retries=getattr(self,'fast_retries',0)+1
+            return True
         return follow is None or self._moot_pipelined(state,now,follow,bound)
+
+    def _blind_active(self):
+        """v19b BLIND_V19B: this frame's player is the recogniser's dead-reckoned estimate (hidden under a label)."""
+        return bool(self.BLIND_V19B and getattr(self,'_blind_frame',False))
+
+    def _motion_hint(self,direction,now):
+        """v19b BLIND_V19B: tell the recogniser the key just sent (it dead-reckons a hidden player with it)."""
+        if not self.BLIND_V19B or self.kind!='maze' or self.timing is None:
+            return
+        fn=getattr(self.tracker,'set_motion_hint',None)
+        if fn is None:
+            return
+        tick=self.timing.tick_ms
+        if not tick:
+            return
+        act=now+max(0.0,self.timing.delay_ms-self.HINT_ACT_TICKS*tick)/1000.0
+        try:
+            fn(direction,act,tick/1000.0)
+        except Exception:
+            pass
+
+    def _flame_hold(self,state,now):
+        """v19b FLAME_HOLD_V19B: keep flames that vanished under / beside the label or popup (see the switch)."""
+        cover=frozenset(getattr(self.tracker,'last_covered_cells',None) or ())
+        prev=getattr(self,'_fh_prev',None)            # (lethal cells, heading by cell, covered) of the last frame
+        ghosts=getattr(self,'_fh_ghosts',None) or []
+        lethal=frozenset(state.enemies)
+        # any flame still drawn (an edible flame flickering back to its lethal look, a frozen one) is not a vanish
+        seen=lethal|frozenset(getattr(state,'edible_enemies',None) or ())|state.frozen_enemies|state.hazards
+        heads={}
+        for tr in getattr(state,'motion_tracks',()) or ():
+            for c in tr.cells:
+                heads[c]=tr.heading
+        tick=(self.timing.tick_ms if self.timing is not None and self.timing.tick_ms else 160.0)/1000.0
+        cell_s=max(0.05,self.FLAME_CELL_TICKS*tick)
+
+        def dist(a,b):
+            dx=abs(a[0]-b[0]);dy=abs(a[1]-b[1])
+            if state.wrap:
+                dx=min(dx,state.width-dx)
+            return dx+dy
+
+        def zone(cells):
+            out=set(cells)
+            for c in cells:
+                for d in Direction:
+                    n=state.neighbor(c,d)
+                    if n is not None:
+                        out.add(n)
+            return out
+        if prev is not None and (prev[2] or cover):
+            near=zone(prev[2]|cover)
+            for c in prev[0]-lethal:
+                if c not in near or any(dist(c,e)<=2 for e in seen):
+                    continue
+                if any(dist(c,g['cell0'])<=1 for g in ghosts):
+                    continue
+                ghosts.append(dict(cell0=c,heading=prev[1].get(c),t0=prev[3],cover=frozenset(prev[2]|cover)))
+                self.flame_holds=getattr(self,'flame_holds',0)+1
+        keep=[];extra=set()
+        for g in ghosts:
+            age=now-g['t0']
+            if age>self.FLAME_HOLD_S:
+                continue
+            cell=g['cell0'];h=g['heading']
+            cov=zone(g['cover'])
+            steps=int(age/cell_s)
+            for _ in range(steps):
+                if h is None:
+                    break
+                n=state.neighbor(cell,h)
+                if n is None or not state.passable(n) or n not in cov:
+                    break
+                cell=n
+            reach=max(2,steps+1)
+            if any(dist(cell,e)<=2 or dist(g['cell0'],e)<=reach for e in seen):
+                continue                                  # seen again (it may have turned: anywhere it can reach)
+            keep.append(g)
+            if cell!=state.player:
+                extra.add(cell)
+        self._fh_ghosts=keep
+        self._fh_prev=(lethal,heads,cover,now)
+        if not extra:
+            return state
+        self.flame_hold_frames=getattr(self,'flame_hold_frames',0)+1
+        return replace(state,enemies=frozenset(state.enemies|extra))
+
+    def _fast_lost(self,now,sent,tick,follow):
+        """v19b FAST_RETRY_V19B: the visible wall stop proves the pending key late enough for one same-key retry."""
+        if not self.FAST_RETRY_V19B or follow is not None or self.retry_budget<=0 or self._blind_active():
+            return False
+        m=self.FAST_RETRY_MARGIN_S
+        if self.player_since is None or now-self.player_since<tick/1000.0+m:
+            return False
+        return now-sent>=self.timing.delay_ms/1000.0+m
 
     def _moot_pipelined(self,state,now,follow,bound):
         """fresh-v8 FRESH-REQ-2: the pipelined follow-up cannot rescue this stop.
@@ -7155,7 +7323,10 @@ class Controller:
             lost=self._sent_dir
         name=getattr(lost,'value',lost)
         if self.retry_budget<=0:
-            alt=self._watchdog_alt(state,lost,now) if self.STUCK_WATCHDOG else None
+            blind=self._blind_active()
+            if blind:
+                self.blind_no_guess=getattr(self,'blind_no_guess',0)+1
+            alt=self._watchdog_alt(state,lost,now) if self.STUCK_WATCHDOG and not blind else None
             if alt is not None:
                 return alt
             return Decision(None,f"Turn {name} not acknowledged after {self.MAZE_RETRIES} retry; input stopped",stop=True)

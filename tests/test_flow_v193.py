@@ -96,7 +96,7 @@ def tearDownModule():
 
 class Tag(unittest.TestCase):
     def test_tag(self):
-        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.12")    # v19.12 tree (was v19.11, v19.10, v19.9, v19.8, v19.7, v19.6, v19.5, v19.4, v19.3)
+        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.13")    # v19.13 tree (was v19.12, v19.11, v19.10, v19.9, v19.8, v19.7, v19.6, v19.5, v19.4, v19.3)
 
     def test_default_on(self):
         self.assertTrue(Controller.FREEZE_NO_DEADRECKON_V193)

@@ -85,6 +85,12 @@ def moved_direction(head: Cell, neck: Cell) -> Optional[str]:
     return "right" if sx == 1 else "left" if sx == -1 else "down" if sy == 1 else "up" if sy == -1 else None
 
 
+def _one_step(a: Cell, b: Cell) -> bool:
+    """a is one move from b (a wrap with the helmet included)."""
+    dx, dy = abs(a[0] - b[0]), abs(a[1] - b[1])
+    return (dy == 0 and dx in (1, COLS - 1)) or (dx == 0 and dy in (1, ROWS - 1))
+
+
 @dataclass
 class FlowItem:
     cell: Cell
@@ -106,6 +112,24 @@ class FlowDirectState:
     # that step: tick_index, moved and direction advance with it (``ahead``), and the gameTick that then confirms the
     # same head does not advance again (``ahead_confirmed``). Off: v19.11.
     STEP_AHEAD_V1912 = True
+    # v19.13 (harness seeds 120, 142, 143, 185): a one-cell event snake (a shrink eaten at length 1 or 2) has no neck,
+    # so the step was not recognised: a key decided on the event was stamped one tick early, the gameTick then
+    # decided again with that key "in flight" and chained a second key 1 ms behind it (both lost: wall at the level
+    # start). On: a one-cell snake one step from the current head is that step too.
+    STEP_AHEAD_SHORT_V1913 = True
+    # v19.13: the restart verdict as soon as the round's
+    # first triple SPAWNS (``foodEaten.superFood.type == triplePoints``) instead of when it is eaten: s0 can only grow by
+    # the foods eaten on the way (no other item can spawn while the triple is up, so the combo state is final). Abandon
+    # when even s0 + RESTART_SPAWN_MARGIN projects below the threshold; keep when s0 already projects to it; in between
+    # wait for the pickup (the v19.11 rule). Off: decided at the pickup only.
+    RESTART_AT_SPAWN_V1913 = True
+    RESTART_SPAWN_MARGIN = 2            # points (foods) the snake may still eat before it reaches the triple
+    # v19.13: ``superFoodCounts`` counts SPAWNS per kind this game and the server caps them
+    # (triplePoints 10, slowDown 3). With 10 triples spawned and none on the board no triple can come: the end-game
+    # (T10) state, even when one was missed. Off: T10 = 10 triples eaten.
+    T10_SPAWNS_V1913 = True
+    TRIPLE_CAP = 10
+    SLOWDOWN_CAP = 3
 
     def __init__(self):
         self.item_lives: List[float] = []       # observed spawn -> superFoodExpired lifetimes (s), kept across rounds
@@ -128,6 +152,8 @@ class FlowDirectState:
         self.round_no += 1
         self.from_start: Optional[bool] = None  # the round was seen from its level 1 start (None: not settled yet)
         self.t1: Optional[Tuple[float, Optional[int], str]] = None   # (at, s0, combo) at the first triple pickup
+        self.t1_spawn: Optional[Tuple[float, Optional[int], str]] = None   # v19.13: (at, s0, combo) when it spawned
+        self.spawn_counts: Dict[str, int] = {}  # v19.13: the server's superFoodCounts (spawns per type this game)
         self.dead_t: Optional[float] = None     # the combo died before any triple
         self._reset_level()
 
@@ -277,9 +303,11 @@ class FlowDirectState:
         step's gameTick) advances the step state with it."""
         if not cells:
             return
-        if (self.STEP_AHEAD_V1912 and self.phase == "running" and len(cells) > 1 and self.snake
-                and cells[0] != self.snake[0] and cells[1] == self.snake[0]):
-            mv = DIR_LETTER.get(moved_direction(cells[0], cells[1]) or "")
+        short = bool(self.STEP_AHEAD_SHORT_V1913 and len(cells) == 1 and self.snake
+                     and _one_step(cells[0], self.snake[0]))
+        if (self.STEP_AHEAD_V1912 and self.phase == "running" and self.snake and cells[0] != self.snake[0]
+                and (short or (len(cells) > 1 and cells[1] == self.snake[0]))):
+            mv = DIR_LETTER.get(moved_direction(cells[0], self.snake[0]) or "")
             if mv is not None:
                 self.moved = mv
                 self.direction = mv                 # gameTick.direction is the direction of the step just made
@@ -294,8 +322,17 @@ class FlowDirectState:
         if isinstance(m.get("totalScore"), (int, float)):
             self.total_score = int(m["totalScore"])
         self.eaten["food"] = self.eaten.get("food", 0) + 1
+        self._take_counts(m.get("superFoodCounts"))
         if m.get("superFood"):
             self._take_item(m["superFood"], at)
+
+    def _take_counts(self, sc) -> None:
+        """v19.13: the server's spawn counts (never lower than what this state already saw)."""
+        if not isinstance(sc, dict):
+            return
+        for k, v in sc.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                self.spawn_counts[str(k)] = max(self.spawn_counts.get(str(k), 0), int(v))
 
     def _take_item(self, sf, at):
         if not isinstance(sf, dict):
@@ -319,6 +356,11 @@ class FlowDirectState:
         if life is None:
             life = self.item_life_s()
         self.item = FlowItem(c, KIND.get(raw, "unknown"), raw, spawned, at + life if exact else spawned + life, exact)
+        if (not same and raw == "triplePoints" and self.t1 is None and self.t1_spawn is None
+                and not self.eaten.get("triplePoints")):
+            # v19.13: the round's first triple is on the board: s0 now (the score after the meal that spawned it)
+            s0 = self.total_score if self.total_score is not None else (0 if self.from_start else None)
+            self.t1_spawn = (at, s0, self.t1_combo())
 
     def _on_superFoodEaten(self, m, at):
         self._event_snake(_cells(m.get("snake")))
@@ -389,6 +431,26 @@ class FlowDirectState:
     def triples_eaten(self) -> int:
         return self.eaten.get("triplePoints", 0)
 
+    @property
+    def triples_spawned(self) -> int:
+        """v19.13: the server's spawn count of triples this game (superFoodCounts)."""
+        return self.spawn_counts.get("triplePoints", 0)
+
+    def triple_on_board(self) -> bool:
+        return self.item is not None and self.item.raw == "triplePoints"
+
+    @property
+    def t10(self) -> bool:
+        """The round's triples are spent: 10 eaten, or (T10_SPAWNS_V1913) 10 spawned and none left on the board."""
+        if self.triples_eaten >= self.TRIPLE_CAP:
+            return True
+        return bool(self.T10_SPAWNS_V1913 and self.triples_spawned >= self.TRIPLE_CAP and not self.triple_on_board())
+
+    @property
+    def slowdowns_left(self) -> int:
+        """v19.13: snowflakes the server can still spawn this game (cap 3)."""
+        return max(0, self.SLOWDOWN_CAP - self.spawn_counts.get("slowDown", 0))
+
     def combo_state(self) -> str:
         """The x50 combo from the server's own slots: "open" (filled slots all extra50, not full), "done" (three
         equal), "dead" (anything else in a slot), "empty"."""
@@ -429,6 +491,16 @@ class FlowDirectState:
                 return "keep", None, "no projection"
             why = f"T1 s0 {self.t1[1]}, combo {self.t1[2]}: projection {proj} vs {thr}"
             return ("abandon" if proj < thr else "keep"), proj, why
+        if self.RESTART_AT_SPAWN_V1913 and self.t1_spawn is not None and self.t1_spawn[1] is not None:
+            _at, s0, combo = self.t1_spawn
+            proj = fc.restart_projection(s0, combo)
+            hi = fc.restart_projection(s0 + self.RESTART_SPAWN_MARGIN, combo)
+            if proj is not None and hi is not None:
+                why = f"T1 spawned at s0 {s0}, combo {combo}: projection {proj} vs {thr}"
+                if hi < thr:
+                    return "abandon", proj, why + f" (at most {hi} by the pickup)"
+                if proj >= thr:
+                    return "keep", proj, why
         if self.dead_t is not None and thr >= fc.RESTART_DEAD_MIN_THR:
             return "abandon", None, f"combo dead before the first triple (threshold {thr})"
         return None, None, ""

@@ -429,7 +429,7 @@ class TestMazeState(unittest.TestCase):
         self.assertEqual((st.width, st.height, st.player, st.wrap, st.direction), (5, 3, (0, 1), True,
                                                                                     Direction.RIGHT))
         self.assertEqual(len(st.walls), 10)
-        self.assertEqual(st.pellets, frozenset({(1, 1)}))
+        self.assertEqual(st.pellets, frozenset({(1, 1), (3, 1)}))     # maze-script: vision parity (dots | orbs)
         self.assertEqual(st.bonuses, frozenset({(3, 1)}))
         self.assertIn(((2, 1), "freeze"), st.powerup_kinds)
         self.assertEqual(st.enemies, frozenset({(4, 1)}))
@@ -441,14 +441,15 @@ class TestMazeState(unittest.TestCase):
         st = s.maze_state(0.3)
         self.assertEqual(st.edible_enemies, frozenset({(3, 1)}))
         self.assertEqual(st.enemies, frozenset())
-        self.assertEqual(st.pellets, frozenset())
-        self.assertIn(((2, 2), "utility"), st.powerup_kinds)
+        self.assertEqual(st.pellets, frozenset({(3, 1)}))
+        self.assertIn(((2, 2), "speed"), st.powerup_kinds)      # maze-script: vision kind names
         s.feed({"event": "maze:tick", "player": {"x": 1, "y": 1, "dir": "right"},
                 "ghosts": [{"id": 1, "x": 3, "y": 1, "released": True, "frightened": False, "eaten": False}],
                 "effects": {"freeze": 3000}}, 0.4)
         st = s.maze_state(0.5)
-        self.assertEqual((st.frozen_enemies, st.enemies, st.edible_enemies), (frozenset({(3, 1)}), frozenset(),
-                                                                              frozenset()))
+        # maze-script: vision parity, every turquoise (freeze) flame is edible; frozen_enemies stays empty
+        self.assertEqual((st.frozen_enemies, st.enemies, st.edible_enemies), (frozenset(), frozenset(),
+                                                                              frozenset({(3, 1)})))
         s.feed({"event": "maze:levelEnded"}, 1.0)
         self.assertEqual(s.phase, "over")
 
@@ -568,7 +569,7 @@ class TestAppModel(unittest.TestCase):
 
     def test_effective_source(self):
         self.assertEqual(appinfo.effective_source("script", "flow"), "script")
-        self.assertEqual(appinfo.effective_source("script", "maze"), "vision")
+        self.assertEqual(appinfo.effective_source("script", "maze"), "script")     # maze-script
         self.assertEqual(appinfo.effective_source("vision", "flow"), "vision")
 
     def test_controller_hook_default_vision_and_direct_decision(self):
@@ -620,7 +621,14 @@ class TestAppModel(unittest.TestCase):
                                     built=(Src(), Snd())), "Stopped")
         self.assertEqual(taps, ["u"])
         self.assertIn("Script mode", said[0])
-        self.assertIn("Snake only", run_script("maze", True, "extension", threading.Event(), said.append))
+        # maze-script: run_script("maze", ...) now PLAYS Maze from the socket (real bridge, real keys) until
+        # cancelled: never call it un-cancelled here. A pre-set cancel returns at once, no source or key built.
+        done = threading.Event()
+        done.set()
+        self.assertEqual(run_script("maze", False, "extension", done, said.append, record=False,
+                                    built=(Src(), Snd())), "Stopped")
+        self.assertIn("Script mode plays Snake and Maze only", run_script("other", True, "extension", done,
+                                                                         said.append))
 
 
 # ---------------------------------------------------------------------------------------------------- extension

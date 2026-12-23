@@ -106,7 +106,7 @@ class Defaults(unittest.TestCase):
         self.assertEqual(p.short_order_gain, 2)
         self.assertEqual((p.combo_x50, p.triple_bank), (flow_core.COMBO_X50_V18G, flow_core.TRIPLE_BANK_V18G))
         from arena_bot import appinfo
-        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.12")    # v19.12 tree (was v19.11, v19.10, v19.9, v19.8, v19.7, v19.6, v19.5, v19.4, v19.3, v19.2, v19.1, v19, v18.7)
+        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.13")    # v19.13 tree (was v19.12, v19.11, v19.10, v19.9, v19.8, v19.7, v19.6, v19.5, v19.4, v19.3, v19.2, v19.1, v19, v18.7)
 
 
 class ShortRoute(unittest.TestCase):

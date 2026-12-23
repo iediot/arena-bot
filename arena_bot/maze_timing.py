@@ -749,7 +749,7 @@ class MazeInputTiming:
                 # t=191-197: 56-60 ms for 6 s while the player moved at 83-140 ms/cell) and normal-speed
                 # samples could never re-enter it.
                 ok = per_cell <= self.OUTLIER_FACTOR * med + (self._obs_gap_ms or 0.0)
-            if ok:
+            if ok and not getattr(self, "no_learn", False):
                 if getattr(self, "_tick_seeded", False):
                     self._tick_samples.clear()      # the first real sample replaces the seed
                     self._tick_seeded = False
@@ -780,6 +780,8 @@ class MazeInputTiming:
                                                         or getattr(self, "_dup_untimed", False))
             clean = (step_dir is not None and not self._pending_pipelined and not untimed_dup
                      and self._clean(state, prev.player, pd, dwell_s))
+            if getattr(self, "no_learn", False):
+                clean = False              # v19b: a dead-reckoned (hidden) player's turn is no latency sample
             self._raw_delay_samples.append(upper)
             if clean:
                 self._delay_samples.append(upper)

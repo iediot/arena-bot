@@ -18,6 +18,7 @@ class DirectRunner:
         self.restarter = restarter     # v19.11: autorestart.ScriptRestart (None: the user starts each round)
         self._verdicts_seen = 0
         self._outside_seen = 0         # v19.12
+        self._notes_seen = 0           # v19.13
         self.flow = DirectFlowController(observes_outgoing=getattr(source, "observes_outgoing", False), clock=clock)
         self.maze = MazeDirectState()
         self.rounds = []           # (levels cleared, total score, won) per finished Flow round
@@ -67,6 +68,12 @@ class DirectRunner:
                                        total=self.flow.outside_count)
             self._status(f"Manual input detected ({self.flow.outside_log[-1][1]}): the bot plans around it; "
                          "keep hands off the arrows")
+        if getattr(self.flow, "note_count", 0) > self._notes_seen:    # v19.13: loop breaks, landing vetoes, replans
+            n = min(self.flow.note_count - self._notes_seen, len(self.flow.notes))
+            self._notes_seen = self.flow.note_count
+            for at, kind, fields in self.flow.notes[-n:] if n else ():
+                if self.recorder is not None and hasattr(self.recorder, "note"):
+                    self.recorder.note(at, kind, **fields)
         if d is None or d.key is None:
             return None
         now = self.clock()

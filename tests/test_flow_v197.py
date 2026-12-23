@@ -49,7 +49,7 @@ class Tracker:
 
 class Defaults(unittest.TestCase):
     def test_switches_and_tag(self):
-        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.12")    # v19.12 tree (was v19.11, v19.10, v19.9, v19.8, v19.7)
+        self.assertEqual(appinfo.SNAKE_PLANNER_TAG, "v19.13")    # v19.13 tree (was v19.12, v19.11, v19.10, v19.9, v19.8, v19.7)
         self.assertTrue(Controller.FLOW_ADOPT_V197)
         self.assertTrue(Controller.FOOD_TAIL_HOLD_V197)
         self.assertEqual(Controller.V197_FOOD_TAIL_S, 0.3)
