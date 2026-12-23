@@ -8,8 +8,9 @@
 # Arena Bot
 
 Arena Bot is a desktop app for macOS, Windows and Linux that plays two browser mini-games, a maze
-game and a snake game, by watching the screen and pressing the arrow keys. It only reads pixels:
-it never touches the page's code, network traffic or game files.
+game and a snake game, by watching the screen and pressing the arrow keys. By default it only reads
+pixels. On macOS an optional [Script mode](#script-mode-macos) reads the game's own messages through a
+small Chrome extension instead. Neither mode sends anything to the game's server or changes the game.
 
 It is a computer-vision and planning project: screen capture (Quartz on macOS, `mss` on Windows
 and Linux), board recognition with OpenCV and NumPy, a small Qt (PySide6) window, and
@@ -25,15 +26,18 @@ search-based planners that decide each move in real time.
   plays whichever game is open and switches with it; Maze or Snake fixes the game. The app
   remembers your choice.
 - **Maze planner.** It plans time-indexed safe paths around the moving hazards, picks up
-  power-ups, and adapts to the board size and the measured input delay.
+  power-ups, and adapts to the board size and the measured input delay. It leaves one dot on the
+  board until the time is up, because clearing the level early gives up the rest of its time. See
+  [Maze mode](#maze-mode).
 - **Snake planner.** It takes the shortest route through the bonus items and then the food, and
   only detours when the snake could not get back to its own tail. It learns the game's speed and
   the input delay while it plays and times each turn to land on the planned cell. It plays level
   after level (barriers from level 2 on) and keeps steering through short display freezes. See
   [Snake mode](#snake-mode).
-- **Vision or Script (Snake, macOS).** Vision reads the screen. Script reads the game's own
-  messages through a small Chrome extension that ships with the app, and still presses ordinary
-  arrow keys. See [Script mode](#script-mode-macos).
+- **Vision or Script (macOS).** Vision reads the screen. Script reads the game's own messages
+  through a small Chrome extension that ships with the app, and still presses ordinary arrow keys.
+  It works for Maze and Snake, each with its own remembered setting. Script is recommended for Maze.
+  See [Script mode](#script-mode-macos).
 - **Works in Chrome or the installed IQOS CLUB web app.** Chrome tabs and Chrome's installed web
   app (PWA) windows are both recognised as the game window. On Windows, Edge works too; on
   Linux, Chromium and Edge.
@@ -57,7 +61,7 @@ The snake game runs on a 21 x 14 board. Each level lasts until its timer runs ou
 still alive, the game moves on to the next level by itself, a little faster each time. A round's
 score only counts when all five levels are finished. In 70 live rounds on macOS with snake planner
 v19.8, 56% finished level 5; finished rounds averaged about 16 million points and the best scored
-about 38 million. 1.4.0 ships v19.12.
+about 38 million. 1.5.0 ships v19.13, which has no checked live results yet.
 
 **Board.** The bot recognises the head, the body rings, the food, the bonus items and, from level 2
 on, the barriers: dark grey bars of 3-4 cells that kill like a wall. When parts of the snake are
@@ -96,25 +100,58 @@ on the Snake intro card and "Începe din nou" on the result card.
 every triple after it, so a round that starts weak cannot catch up. At the first triple pickup, if
 the score just before it (doubled while the x50 combo can still fire) is below
 `snake_restart_threshold` (default 300), the bot ends the round on purpose and starts a new one.
+In Script mode it can decide as soon as that triple appears.
 Set `"snake_restart_threshold": 0` in `settings.json` (see [Usage](#usage)) to keep every round. A
 round the bot joined part-way is always kept.
 
-### Script mode (macOS)
+## Maze mode
 
-Script mode plays Snake from the game's own WebSocket messages instead of screenshots; it still
-presses ordinary arrow keys and clicks "Începe din nou" on screen, so the game window must stay in
-front. Maze always plays by vision. Script mode is macOS and Chrome only; on Windows and Linux the
-toggle is hidden.
+The maze game has five levels, each with its own timer, and flames that chase the player. The bot
+plans a few seconds ahead, avoids cells a flame could reach in time, and eats flames while they are
+blue. A diamond is taken whenever a safe enough route exists. Dots are collected on the way to
+other targets, and one dot is kept until the level's time is up.
+
+**Use Script mode for Maze on macOS.** The planner in 1.5.0 (v24) was developed and tuned with
+Script mode's exact, once-per-tick data. Live, in Script mode:
+
+- Planner v22b: 21 complete games checked; all 21 finished level 5, with a median score of about
+  143,000.
+- Planner v23b: 4 complete games when checked, too few for a comparison.
+- Planner v24, the one in 1.5.0: no checked live results yet. In simulation it does not differ
+  measurably from v23b.
+
+**Vision mode for Maze** (the only mode on Windows and Linux) uses the same planner but is not better
+than in 1.4.0. In 300 simulated Vision games against the 1.4.0 planner, v24 lost more lives (429
+against 366) and its median score was lower on both test sets (about 104,000 against 114,000, and
+92,000 against 116,000; the score differences are within the noise). The simulation used macOS
+timing, not Windows or Linux.
+
+Known limit: the bot still turns back and forth more than it should in some positions.
+
+## Script mode (macOS)
+
+Script mode plays Maze and Snake from the game's own WebSocket messages instead of screenshots. It
+still presses ordinary arrow keys and clicks "Începe din nou" on screen, so the game window must
+stay in front. Script mode is macOS and Chrome only; on Windows and Linux the toggle is hidden and
+both games play by vision.
 
 1. Load the extension once: open `chrome://extensions`, turn on **Developer mode**, click **Load
    unpacked**, press **Cmd+Shift+G** and choose
    `/Applications/Arena Bot.app/Contents/Resources/app/arena_bot/direct/extension` (the disk image
-   also has a copy in its `Chrome Extension` folder). "Arena Bot direct read" 1.1.0 appears. It
-   runs only on `iqos.ro` and `gft-dev.ro` pages and only forwards the game socket's messages to the
-   app on `127.0.0.1`.
-2. In Arena Bot choose **Snake** and **Script**, then press **Start**.
+   also has a copy in its `Chrome Extension` folder). "Arena Bot direct read" 1.2.0 appears. It
+   runs only on `iqos.ro` and `gft-dev.ro` pages. It forwards the game socket's messages, and where
+   the page shows its start or restart button, to the app on `127.0.0.1`.
+2. In Arena Bot choose **Maze** or **Snake**, then **Script**, then press **Start**. The choice is
+   remembered for each game.
 3. Reload the game page (Cmd+R). A page that was open before the extension was loaded does not
    get it until it is reloaded. The status line shows `receiving frames (N)` once a level starts.
+
+**Updating from 1.4.0:** the extension changed. Click the circular arrow on "Arena Bot direct read"
+in `chrome://extensions`, check that it shows 1.2.0 (if not, remove it and load the folder above
+again), then reload the game page.
+
+If the messages stop during a Maze level, the bot plays on by vision and goes back to Script when
+it can follow the game again.
 
 More detail and troubleshooting: [arena_bot/direct/README.md](arena_bot/direct/README.md).
 
@@ -130,7 +167,7 @@ More detail and troubleshooting: [arena_bot/direct/README.md](arena_bot/direct/R
 
 | Platform | Status | Capture | Keys and clicks | Text recognition |
 |---|---|---|---|---|
-| **macOS** 13+ (Apple silicon) | Full support, tested; Script mode (Snake) | Quartz | Quartz events | Apple Vision |
+| **macOS** 13+ (Apple silicon) | Full support, tested; Script mode | Quartz | Quartz events | Apple Vision |
 | **Windows** 10/11 x64 | New in 1.1, not yet tested on a live game | `mss` | `SendInput` (scan codes) | Windows OCR, Tesseract as fallback |
 | **Linux** x64, X11 session | New in 1.1, not yet tested on a live game | `mss` | XTEST | Tesseract |
 | **Linux**, Wayland session | Limited: not supported | | | |
@@ -258,7 +295,8 @@ you play.
 
 1. Open the game in Chrome (or the installed web app) and keep the board fully visible.
 2. Open Arena Bot and choose **Auto** (plays whichever game is open), **Maze** or **Snake**. On
-   macOS, Snake can also run in **Script** mode (see [Script mode](#script-mode-macos)).
+   macOS both games can also run in **Script** mode, recommended for Maze (see
+   [Script mode](#script-mode-macos)).
 3. Click **Start**. The title bar shows the state: *Running*, *Paused: reason* or
    *Stopped: reason*.
 4. Click **Stop** at any time. Moving the game window or switching apps also pauses the bot.
@@ -267,7 +305,7 @@ Files the app writes, all outside the app folder:
 
 | What | macOS | Windows | Linux |
 |---|---|---|---|
-| settings (last selected game, Auto mode, Vision or Script, `snake_restart_threshold`; `flow_timing.json`: learned Snake timing) | `~/Library/Application Support/ArenaBot/settings.json` | `%APPDATA%\ArenaBot\settings.json` | `~/.config/arena-bot/settings.json` |
+| settings (last selected game, Auto mode, Vision or Script for each game, `snake_restart_threshold`; `flow_timing.json`: learned Snake timing) | `~/Library/Application Support/ArenaBot/settings.json` | `%APPDATA%\ArenaBot\settings.json` | `~/.config/arena-bot/settings.json` |
 | log directory | `~/Library/Logs/ArenaBot/` | `%LOCALAPPDATA%\ArenaBot\Logs\` | `~/.local/state/arena-bot/` |
 
 Script mode records each run to `~/Library/Application Support/ArenaBot/direct/` (the game's
